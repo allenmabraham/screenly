@@ -86,6 +86,6 @@ for i in $(seq 1 60); do curl -sf -m 20 http://localhost:3000/api/health/ready &
 pgrep -qf '^node dist/index.js' || { tmux kill-session -t screenly-worker 2>/dev/null; tmux new-session -d -s screenly-worker -c /agent/repos/screenly -- /bin/bash -c 'set -a; . apps/web/.env.local; set +a; pnpm --filter @screenly/worker build && pnpm --filter @screenly/worker start'; }
 ```
 
-Right after a fresh boot, wait for the `start` script to finish instead of running
-this; the two would race to start the web app. Success is the `{"status":"ok",...}`
+Right after a fresh boot, wait for `/api/health/ready` instead of running this, or it
+races the `start` script to start the web app. Then run it to start the worker. Success is the `{"status":"ok",...}`
 line. If it is missing, read `tmux capture-pane -p -S - -t screenly-web`.
