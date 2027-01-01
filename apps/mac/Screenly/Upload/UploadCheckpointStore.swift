@@ -53,8 +53,10 @@ actor UploadCheckpointStore {
     }
 
     func all() -> [UploadCheckpoint] {
+        // Foundation refuses to enumerate a directory symlink directly. Resolve
+        // the queue only; keep each child unresolved for readCheckpoint's checks.
         guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directoryURL,
+            at: directoryURL.resolvingSymlinksInPath(),
             includingPropertiesForKeys: nil
         ) else {
             return []

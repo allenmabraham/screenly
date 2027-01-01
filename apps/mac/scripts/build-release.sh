@@ -149,7 +149,9 @@ plist="$app/Contents/Info.plist"
 [[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$marketing_version" ]]
 [[ "$(plutil -extract CFBundleVersion raw "$plist")" == "$build_number" ]]
 [[ "$(plutil -extract CFBundleExecutable raw "$plist")" == Screenly ]]
-lipo "$app/Contents/MacOS/Screenly" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  lipo "$app/Contents/MacOS/Screenly" -verify_arch "$arch"
+done
 codesign --verify --deep --strict "$app"
 if [[ "$unsigned_build" != true ]]; then
   [[ "$(plutil -extract ScreenlyServerURL raw "$plist")" == "$server_url" ]]
