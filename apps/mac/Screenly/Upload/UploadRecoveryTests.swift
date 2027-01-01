@@ -40,6 +40,28 @@ private enum UploadRecoveryTests {
         let wrongAccount = await uploader.pendingFiles(for: another)
         precondition(wrongAccount.isEmpty)
 
+        // The queue's parent can be an alias (e.g. /var → /private/var),
+        // but a checkpoint itself must be a regular file with the exact name.
+        let alias = root.appending(path: "QueueAlias", directoryHint: .isDirectory)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: queue)
+        let aliased = UploadCheckpointStore(directoryURL: alias)
+        let aliasedFiles = await aliased.all()
+        precondition(Set(aliasedFiles.map(\.fileURL)) == Set(files))
+        let leaf = files[0].lastPathComponent + ".json"
+        let original = queue.appending(path: leaf)
+        let moved = root.appending(path: leaf)
+        try FileManager.default.moveItem(at: original, to: moved)
+        try FileManager.default.copyItem(at: moved, to: queue.appending(path: "wrong.json"))
+        try FileManager.default.createSymbolicLink(at: original, withDestinationURL: moved)
+        let safeFiles = await restarted.all()
+        precondition(safeFiles.map(\.fileURL) == [files[1]])
+        do {
+            _ = try await restarted.enqueue(fileURL: files[0], client: owner)
+            preconditionFailure("Must not resume through a checkpoint symlink")
+        } catch UploadError.invalidResponse {}
+        try FileManager.default.removeItem(at: original)
+        try FileManager.default.moveItem(at: moved, to: original)
+
         var started = try await restarted.enqueue(fileURL: files[0], client: owner)
         let videoID = UUID()
         started.initiation = InitiateUploadResponse(

@@ -33,7 +33,7 @@ actor UploadCheckpointStore {
     func enqueue(fileURL: URL, client: ScreenlyAPIClient) throws -> UploadCheckpoint {
         let destination = checkpointURL(for: fileURL)
         if FileManager.default.fileExists(atPath: destination.path) {
-            let existing = try decoder.decode(UploadCheckpoint.self, from: Data(contentsOf: destination))
+            let existing = try readCheckpoint(at: destination)
             guard existing.fileURL == fileURL, existing.belongs(to: client) else {
                 throw UploadError.differentAccount
             }
@@ -60,17 +60,22 @@ actor UploadCheckpointStore {
             return []
         }
 
-        return files.compactMap { file in
-            guard file.pathExtension == "json",
-                  let data = try? Data(contentsOf: file) else {
-                return nil
-            }
-            guard let checkpoint = try? decoder.decode(UploadCheckpoint.self, from: data),
-                  checkpointURL(for: checkpoint.fileURL).path == file.path else {
-                return nil
-            }
-            return checkpoint
+        return files.compactMap { try? readCheckpoint(at: $0) }
+    }
+
+    private func readCheckpoint(at file: URL) throws -> UploadCheckpoint {
+        let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard file.pathExtension == "json", attributes.isRegularFile == true,
+              attributes.isSymbolicLink == false else {
+            throw UploadError.invalidResponse
         }
+        let checkpoint = try decoder.decode(UploadCheckpoint.self, from: Data(contentsOf: file))
+        // Both callers supply a direct child of directoryURL. Foundation can
+        // enumerate /var as /private/var, so compare the exact leaf, not the prefix.
+        guard checkpointURL(for: checkpoint.fileURL).lastPathComponent == file.lastPathComponent else {
+            throw UploadError.invalidResponse
+        }
+        return checkpoint
     }
 
     func save(_ checkpoint: UploadCheckpoint) throws {
