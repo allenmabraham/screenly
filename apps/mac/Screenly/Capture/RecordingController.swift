@@ -11,12 +11,19 @@ final class RecordingController: ObservableObject {
     let settings: RecorderSettings
     let permissions: PermissionManager
 
-    private let engine = CaptureEngine()
+    var isChangingAccount = false
+    private var engine: CaptureEngine?
+    private var captureClient: ScreenlyAPIClient?
     private let uploader = MultipartUploader()
     private var elapsedTimer: Timer?
     private var currentFileURL: URL?
+    private var startupTask: Task<Void, Never>?
     private var activeUploadTask: Task<Void, Never>?
     private var finishingTask: Task<Void, Never>?
+    private var isQuitting = false
+    private var discardRequested = false
+
+    var canRetryUpload: Bool { currentFileURL != nil }
 
     init(
         settings: RecorderSettings,
@@ -27,13 +34,18 @@ final class RecordingController: ObservableObject {
     }
 
     func start(target: CaptureTarget, options: RecordingOptions) {
-        guard state == .idle || isTerminalState else {
+        guard !isQuitting, !isChangingAccount, state == .idle || isTerminalState else {
             return
         }
-        guard makeClient() != nil else {
+        currentFileURL = nil
+        guard let client = makeClient() else {
             state = .failed(
                 message: "Sign in or add a server and recorder token in Settings."
             )
+            return
+        }
+        guard permissions.canRecordScreen else {
+            state = .failed(message: "Screen Recording permission is required.")
             return
         }
         if options.capturesMicrophone,
@@ -47,38 +59,50 @@ final class RecordingController: ObservableObject {
             return
         }
 
-        activeUploadTask?.cancel()
-        activeUploadTask = Task { [weak self] in
+        captureClient = client
+        discardRequested = false
+        state = .preparing
+        startupTask = Task { [weak self] in
             guard let self else { return }
+            defer { startupTask = nil }
             do {
-                state = .preparing
                 for count in stride(from: 3, through: 1, by: -1) {
+                    try Task.checkCancellation()
                     state = .countdown(count)
                     try await Task.sleep(for: .seconds(1))
                 }
 
+                try Task.checkCancellation()
+                state = .preparing
                 let outputURL = try makeRecordingURL()
-                currentFileURL = outputURL
-                try await engine.start(
+                let capture = CaptureEngine()
+                engine = capture
+                try await capture.start(
                     target: target,
                     options: options,
                     outputURL: outputURL
-                ) { [weak self] error in
-                    Task { @MainActor in
-                        self?.handleCaptureError(error)
+                ) { [weak self, weak capture] error in
+                    Task { @MainActor [weak self, weak capture] in
+                        guard let self, let capture, self.engine === capture else { return }
+                        self.finish(error: error)
                     }
-                } onCameraFrame: { [weak self] image in
-                    Task { @MainActor in
-                        self?.webcamPreview = image
+                } onCameraFrame: { [weak self, weak capture] image in
+                    Task { @MainActor [weak self, weak capture] in
+                        guard let self, let capture, self.engine === capture,
+                              self.state == .recording || self.state == .paused else { return }
+                        self.webcamPreview = image
                     }
                 }
+                guard state != .finishing else { return }
                 elapsedSeconds = 0
                 startElapsedTimer()
                 state = .recording
-            } catch is CancellationError {
-                state = .idle
             } catch {
-                state = .failed(message: error.localizedDescription)
+                engine = nil
+                if state != .finishing {
+                    captureClient = nil
+                    state = .failed(message: error.localizedDescription)
+                }
             }
         }
     }
@@ -86,11 +110,11 @@ final class RecordingController: ObservableObject {
     func pauseOrResume() {
         switch state {
         case .recording:
-            engine.setPaused(true)
+            engine?.setPaused(true)
             stopElapsedTimer()
             state = .paused
         case .paused:
-            engine.setPaused(false)
+            engine?.setPaused(false)
             startElapsedTimer()
             state = .recording
         default:
@@ -99,159 +123,182 @@ final class RecordingController: ObservableObject {
     }
 
     func stop() {
-        guard state == .recording || state == .paused else {
-            return
-        }
-        stopElapsedTimer()
-        state = .finishing
+        guard state == .recording || state == .paused else { return }
+        finish()
+    }
 
-        finishingTask?.cancel()
+    private func finish(error captureError: Error? = nil) {
+        guard state.isActive, state != .finishing, finishingTask == nil else { return }
+        stopElapsedTimer()
+        webcamPreview = nil
+        state = .finishing
+        if discardRequested || isQuitting { startupTask?.cancel() }
         finishingTask = Task { [weak self] in
             guard let self else { return }
-            defer { finishingTask = nil }
+            defer {
+                finishingTask = nil
+                self.engine = nil
+                captureClient = nil
+            }
+            await startupTask?.value
+            guard let engine = self.engine, let client = captureClient else {
+                if let captureError, !discardRequested {
+                    state = .failed(message: captureError.localizedDescription)
+                } else {
+                    state = .idle
+                }
+                return
+            }
+            if discardRequested {
+                await engine.cancel()
+                state = .idle
+                return
+            }
             do {
                 let fileURL = try await engine.stop()
                 currentFileURL = fileURL
-                try Task.checkCancellation()
-                beginUpload(fileURL: fileURL, opensSharePage: true)
-            } catch is CancellationError {
-                return
+                try await uploader.enqueue(fileURL: fileURL, client: client)
+                if discardRequested {
+                    await discardFile(fileURL, client: client)
+                } else if let captureError {
+                    state = .failed(message: "\(captureError.localizedDescription) The partial recording was saved.")
+                } else if !isQuitting {
+                    beginUpload(client: client, file: fileURL, opensSharePage: true)
+                }
             } catch {
-                state = .failed(message: error.localizedDescription)
+                state = .failed(message: (captureError ?? error).localizedDescription)
             }
         }
     }
 
     func discard() {
-        let wasFinishing = state == .finishing
-        let pendingFinishingTask = finishingTask
-        pendingFinishingTask?.cancel()
-        finishingTask = nil
-        activeUploadTask?.cancel()
-        stopElapsedTimer()
-        let client = makeClient()
-
-        Task { [weak self] in
-            guard let self else { return }
-            if state == .recording || state == .paused {
-                _ = try? await engine.stop()
-            } else if wasFinishing {
-                await pendingFinishingTask?.value
+        guard !isQuitting, !discardRequested else { return }
+        if case .uploading = state, let client = makeClient(), let file = currentFileURL {
+            discardRequested = true
+            state = .finishing
+            activeUploadTask?.cancel()
+            finishingTask = Task {
+                await activeUploadTask?.value
+                await discardFile(file, client: client)
+                finishingTask = nil
             }
-            if let currentFileURL {
-                if let client {
-                    await uploader.discard(
-                        fileURL: currentFileURL,
-                        client: client
-                    )
-                }
-                try? FileManager.default.removeItem(at: currentFileURL)
-            }
-            self.currentFileURL = nil
-            webcamPreview = nil
-            state = .idle
+        } else if state.isActive {
+            discardRequested = true
+            finish()
         }
+    }
+
+    private func discardFile(_ file: URL, client: ScreenlyAPIClient) async {
+        await uploader.discard(fileURL: file, client: client)
+        try? FileManager.default.removeItem(at: file)
+        currentFileURL = nil
+        state = .idle
+    }
+
+    func prepareForTermination() async {
+        isQuitting = true
+        if state.isActive { finish() }
+        await finishingTask?.value
+        activeUploadTask?.cancel()
+        await activeUploadTask?.value
     }
 
     func reset() {
         guard isTerminalState else { return }
+        currentFileURL = nil
         state = .idle
         elapsedSeconds = 0
     }
 
     func retryUpload() {
-        guard case .failed = state, let currentFileURL else {
+        guard case .failed = state, let currentFileURL, let client = makeClient() else {
             return
         }
-        beginUpload(fileURL: currentFileURL, opensSharePage: false)
+        beginUpload(client: client, file: currentFileURL, opensSharePage: false)
     }
 
     func updateWebcamFrame(_ frame: CGRect) {
-        engine.updateWebcamFrame(frame)
+        engine?.updateWebcamFrame(frame)
     }
 
     func resumePendingUploads() {
-        guard let client = makeClient() else {
-            return
-        }
-
-        Task { [weak self] in
-            guard let self else { return }
-            let files = await uploader.pendingFiles(for: client)
-            guard let file = files.first else { return }
-            currentFileURL = file
-            beginUpload(fileURL: file, opensSharePage: false)
-        }
+        guard state == .idle || isTerminalState, let client = makeClient() else { return }
+        beginUpload(client: client, file: nil, opensSharePage: false)
     }
 
-    private func beginUpload(fileURL: URL, opensSharePage: Bool) {
-        guard let client = makeClient() else {
-            state = .failed(message: "The upload server is not configured.")
-            return
-        }
-
+    private func beginUpload(client: ScreenlyAPIClient, file: URL?, opensSharePage: Bool) {
+        guard !isQuitting, activeUploadTask == nil else { return }
+        let previousState = state
+        discardRequested = false
         state = .uploading(progress: 0)
         activeUploadTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let receipt = try await uploader.upload(
-                    fileURL: fileURL,
-                    client: client,
-                    recorderName: settings.recorderName
-                ) { receipt in
-                    Task { @MainActor [weak self] in
-                        self?.handleUploadInitiated(
-                            receipt,
-                            opensSharePage: opensSharePage
-                        )
-                    }
-                } onProgress: { progress in
-                    Task { @MainActor [weak self] in
+            defer { activeUploadTask = nil }
+            let files: [URL]
+            if let file {
+                files = [file]
+            } else {
+                files = await uploader.pendingFiles(for: client)
+            }
+            var failure: (URL, Error)?
+            var lastReceipt: UploadReceipt?
+            for fileURL in files {
+                guard !Task.isCancelled else { return }
+                currentFileURL = fileURL
+                state = .uploading(progress: 0)
+                do {
+                    lastReceipt = try await uploader.upload(
+                        fileURL: fileURL,
+                        client: client,
+                        recorderName: settings.recorderName
+                    ) { [weak self] receipt in
+                        guard !Task.isCancelled else { return }
+                        self?.handleUploadInitiated(receipt, opensSharePage: opensSharePage)
+                    } onProgress: { [weak self] progress in
+                        guard !Task.isCancelled else { return }
                         self?.state = .uploading(progress: progress)
                     }
+                    try? FileManager.default.removeItem(at: fileURL)
+                } catch {
+                    if failure == nil { failure = (fileURL, error) }
                 }
-
-                try? FileManager.default.removeItem(at: fileURL)
                 currentFileURL = nil
-                state = .uploaded(shareURL: receipt.shareURL)
-            } catch is CancellationError {
-                return
-            } catch {
-                if Task.isCancelled {
-                    return
-                }
+            }
+            guard !Task.isCancelled else { return }
+            if let (failedFile, error) = failure {
+                currentFileURL = failedFile
                 state = .failed(message: error.localizedDescription)
+            } else if let lastReceipt {
+                state = .uploaded(shareURL: lastReceipt.shareURL)
+            } else {
+                state = previousState
             }
         }
     }
 
     private func makeClient() -> ScreenlyAPIClient? {
-        guard let baseURL = URL(string: settings.serverURL),
-              ["http", "https"].contains(baseURL.scheme?.lowercased()),
+        guard !settings.hasStoredSession || (settings.userID != nil && settings.isAuthenticated),
+              let baseURL = URL(string: settings.serverURL),
+              let scheme = baseURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = baseURL.host?.lowercased(),
               !host.isEmpty,
               !settings.apiToken.isEmpty else {
             return nil
         }
-        if baseURL.scheme?.lowercased() == "http",
+        if scheme == "http",
            !["localhost", "127.0.0.1", "::1"].contains(host) {
             return nil
         }
         return ScreenlyAPIClient(
             baseURL: baseURL,
             token: settings.apiToken,
-            workspaceID: settings.activeWorkspaceID
+            workspaceID: settings.activeWorkspaceID,
+            userID: settings.userID
         )
     }
 
     private func makeRecordingURL() throws -> URL {
-        let applicationSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first!
-        let directory = applicationSupport
-            .appending(path: "Screenly", directoryHint: .isDirectory)
-            .appending(path: "Recordings", directoryHint: .isDirectory)
+        let directory = UploadCheckpointStore.recordingsDirectory
         try FileManager.default.createDirectory(
             at: directory,
             withIntermediateDirectories: true
@@ -289,11 +336,6 @@ final class RecordingController: ObservableObject {
         if opensSharePage {
             NSWorkspace.shared.open(receipt.shareURL)
         }
-    }
-
-    private func handleCaptureError(_ error: Error) {
-        stopElapsedTimer()
-        state = .failed(message: error.localizedDescription)
     }
 
     private var isTerminalState: Bool {

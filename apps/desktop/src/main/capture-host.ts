@@ -1,5 +1,5 @@
 import { type BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
-import { type FileHandle, open, rm } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 
 import type { Rect } from "../core/capture-geometry";
 import {
@@ -17,6 +17,9 @@ type Pending = {
   reject: (error: Error) => void;
 };
 
+const MAX_PENDING_BYTES = 32 * 1024 * 1024;
+const MAX_PENDING_CHUNKS = 16;
+
 export type CaptureEventHandler = (event: CaptureEvent) => void;
 
 /**
@@ -32,6 +35,8 @@ export class CaptureHost {
   private writeQueue: Promise<void> = Promise.resolve();
   private writeError: Error | null = null;
   private bytesWritten = 0;
+  private pendingBytes = 0;
+  private pendingChunks = 0;
 
   constructor(private readonly onEvent: CaptureEventHandler) {
     ipcMain.on(CHANNELS.captureReply, this.handleReply);
@@ -64,6 +69,9 @@ export class CaptureHost {
       );
     });
     window.webContents.on("render-process-gone", (_event, details) => {
+      if (this.window !== window) {
+        return;
+      }
       this.rejectAll(new Error(`The capture process stopped (${details.reason}).`));
       this.onEvent({
         type: "error",
@@ -72,8 +80,11 @@ export class CaptureHost {
     });
 
     const prepared = (await this.send({ type: "prepare", config })) as CapturePrepared;
+    if (prepared.format.extension !== ".mp4" && prepared.format.extension !== ".webm") {
+      throw new Error("The recording encoder returned an unsupported file format.");
+    }
     const filePath = `${outputBasePath}${prepared.format.extension}`;
-    this.file = await open(filePath, "w", 0o600);
+    this.file = await open(filePath, "wx", 0o600);
     return { ...prepared, filePath };
   }
 
@@ -97,29 +108,31 @@ export class CaptureHost {
 
   /** Stops the recording and resolves once every byte is on disk. */
   async stop() {
-    await this.send({ type: "stop" });
-    await this.writeQueue;
-    const error = this.writeError;
-    const bytes = this.bytesWritten;
-    await this.closeFile();
-    await this.destroyWindow();
-    if (error) {
-      throw error;
+    try {
+      await this.send({ type: "stop" });
+      this.destroyWindow();
+      await this.writeQueue;
+      if (this.writeError) {
+        throw this.writeError;
+      }
+      if (!this.file || this.bytesWritten === 0) {
+        throw new Error("The recording did not contain any video.");
+      }
+      await this.file.sync();
+      return this.bytesWritten;
+    } finally {
+      this.destroyWindow();
+      await this.writeQueue;
+      await this.closeFile();
     }
-    if (bytes === 0) {
-      throw new Error("The recording did not contain any video.");
-    }
-    return bytes;
   }
 
   /** Abandons the capture. The caller removes the output file. */
   async dispose() {
-    if (this.window && !this.window.isDestroyed()) {
-      await this.send({ type: "cancel" }).catch(() => undefined);
-    }
-    await this.writeQueue.catch(() => undefined);
-    await this.closeFile();
-    await this.destroyWindow();
+    // Stop IPC before draining. A wedged renderer may never acknowledge cancel.
+    this.destroyWindow();
+    await this.writeQueue;
+    await this.closeFile().catch(() => undefined);
   }
 
   private async send(command: CaptureCommand) {
@@ -127,12 +140,23 @@ export class CaptureHost {
     if (!window || window.isDestroyed() || !this.ready) {
       throw new Error("The recording encoder was not started.");
     }
-    await this.ready;
+    const ready = this.ready;
     const id = this.nextID++;
-    return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      window.webContents.send(CHANNELS.captureCommand, { id, command });
-    });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        timer = setTimeout(() => reject(new Error("The recording encoder timed out.")), 60_000);
+        void ready.then(() => {
+          if (this.pending.has(id)) {
+            window.webContents.send(CHANNELS.captureCommand, { id, command });
+          }
+        }).catch(reject);
+      });
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    }
   }
 
   private readonly handleReply = (event: IpcMainEvent, reply: CaptureReply) => {
@@ -153,6 +177,10 @@ export class CaptureHost {
 
   private readonly handleEvent = (event: IpcMainEvent, payload: CaptureEvent) => {
     if (this.isCaptureSender(event)) {
+      if (payload.type === "error") {
+        this.writeError ??= new Error(payload.message);
+        this.rejectAll(this.writeError);
+      }
       this.onEvent(payload);
     }
   };
@@ -165,13 +193,25 @@ export class CaptureHost {
       return;
     }
     const file = this.file;
+    if (!file || this.writeError || !chunk.byteLength) {
+      return;
+    }
+    if (this.pendingBytes + chunk.byteLength > MAX_PENDING_BYTES ||
+        this.pendingChunks >= MAX_PENDING_CHUNKS) {
+      this.writeError = new Error("The disk could not keep up with the recording.");
+      this.onEvent({ type: "error", message: this.writeError.message });
+      return;
+    }
+    this.pendingBytes += chunk.byteLength;
+    this.pendingChunks++;
     const data = new Uint8Array(chunk);
     this.writeQueue = this.writeQueue.then(async () => {
-      if (!file || this.writeError || data.byteLength === 0) {
-        return;
-      }
       try {
-        await file.write(data);
+        if (this.writeError) {
+          return;
+        }
+        // Unlike a single write(), writeFile handles short writes.
+        await file.writeFile(data);
         this.bytesWritten += data.byteLength;
       } catch (error) {
         this.writeError =
@@ -180,6 +220,9 @@ export class CaptureHost {
           type: "error",
           message: "The recording could not be saved to disk. Check free space and try again.",
         });
+      } finally {
+        this.pendingBytes -= data.byteLength;
+        this.pendingChunks--;
       }
     });
     return this.writeQueue;
@@ -204,11 +247,11 @@ export class CaptureHost {
     const file = this.file;
     this.file = null;
     if (file) {
-      await file.close().catch(() => undefined);
+      await file.close();
     }
   }
 
-  private async destroyWindow() {
+  private destroyWindow() {
     const window = this.window;
     this.window = null;
     this.ready = null;
@@ -217,8 +260,4 @@ export class CaptureHost {
       window.destroy();
     }
   }
-}
-
-export async function removeFile(filePath: string) {
-  await rm(filePath, { force: true }).catch(() => undefined);
 }

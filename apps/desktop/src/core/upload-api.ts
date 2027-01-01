@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
+
 import {
   type FetchLike,
   readErrorMessage,
   statusText,
   withTimeout,
 } from "./http";
-import { joinServerPath } from "./server-url";
+import { isAllowedServerURL, joinServerPath } from "./server-url";
 
 export type InitiateUploadResponse = {
   videoId: string;
@@ -52,6 +54,10 @@ export class UploadError extends Error {
         return "The server returned an invalid response.";
       case "server":
         return "Upload failed.";
+      default: {
+        const unexpected: never = kind;
+        throw new Error(`Unknown upload error: ${unexpected}`);
+      }
     }
   }
 }
@@ -60,11 +66,13 @@ export type UploadClientConfiguration = {
   baseURL: string;
   token: string;
   workspaceID: string | null;
+  accountID?: string;
 };
 
 export class UploadAPIClient {
   readonly baseURL: string;
   readonly workspaceID: string | null;
+  readonly accountKey: string;
   private readonly token: string;
 
   constructor(
@@ -74,6 +82,10 @@ export class UploadAPIClient {
     this.baseURL = configuration.baseURL;
     this.token = configuration.token;
     this.workspaceID = configuration.workspaceID;
+    // Manual tokens have no separate account identity. Never persist the token.
+    this.accountKey = createHash("sha256")
+      .update(configuration.accountID ? `user:${configuration.accountID}` : `token:${this.token}`)
+      .digest("hex");
   }
 
   async initiate(
@@ -97,10 +109,14 @@ export class UploadAPIClient {
       },
       signal,
     );
-    if (!isInitiateUploadResponse(response)) {
+    if (
+      !isInitiateUploadResponse(response) ||
+      response.partCount !== Math.ceil(input.sizeBytes / response.partSizeBytes)
+    ) {
       throw new UploadError("invalidResponse");
     }
-    return response;
+    const { videoId, slug, shareUrl, uploadId, partSizeBytes, partCount } = response;
+    return { videoId, slug, shareUrl, uploadId, partSizeBytes, partCount };
   }
 
   async signParts(
@@ -136,6 +152,7 @@ export class UploadAPIClient {
       joinServerPath(this.baseURL, `api/uploads/${videoId}`),
       {
         method: "DELETE",
+        redirect: "error",
         headers: this.headers(),
         signal: withTimeout(signal, 60_000),
       },
@@ -146,6 +163,7 @@ export class UploadAPIClient {
   private async send(path: string, body: unknown, signal?: AbortSignal) {
     const response = await this.fetchImpl(joinServerPath(this.baseURL, path), {
       method: "POST",
+      redirect: "error",
       headers: {
         ...this.headers(),
         "Content-Type": "application/json",
@@ -184,37 +202,30 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isPositiveInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
+
+export const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export function isInitiateUploadResponse(
   value: unknown,
 ): value is InitiateUploadResponse {
-  if (!isObject(value)) {
-    return false;
-  }
-  if (
-    typeof value.videoId !== "string" ||
-    typeof value.slug !== "string" ||
-    typeof value.shareUrl !== "string" ||
-    typeof value.uploadId !== "string" ||
-    !isPositiveInteger(value.partSizeBytes) ||
-    !isPositiveInteger(value.partCount)
-  ) {
-    return false;
-  }
-  try {
-    new URL(value.shareUrl);
-    return true;
-  } catch {
-    return false;
-  }
+  return (
+    isObject(value) &&
+    typeof value.videoId === "string" && UUID_PATTERN.test(value.videoId) &&
+    typeof value.slug === "string" &&
+    typeof value.shareUrl === "string" && isAllowedServerURL(value.shareUrl) &&
+    typeof value.uploadId === "string" &&
+    isPositiveInteger(value.partSizeBytes) && value.partSizeBytes <= 64 * 1024 * 1024 &&
+    isPositiveInteger(value.partCount) && value.partCount <= 10_000
+  );
 }
 
 function isSignedUploadPart(value: unknown): value is SignedUploadPart {
   return (
     isObject(value) &&
     isPositiveInteger(value.partNumber) &&
-    typeof value.url === "string"
+    typeof value.url === "string" &&
+    isAllowedServerURL(value.url)
   );
 }

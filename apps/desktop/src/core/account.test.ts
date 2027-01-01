@@ -142,12 +142,17 @@ test("a revoked session signs the device out", async () => {
   assert.equal(account.authenticationError, "Session revoked.");
 });
 
-test("sign-out is blocked while a recording is active", async () => {
-  const { account, settings } = makeAccount(() => jsonResponse(201, loginResponse()), {
-    canChange: () => false,
+test("sign-in and sign-out are blocked while a recording is active", async () => {
+  let recording = false;
+  const { account, settings, calls } = makeAccount(() => jsonResponse(201, loginResponse()), {
+    canChange: () => !recording,
   });
   await account.login("ada", "password");
+  recording = true;
+  await account.login("another", "password");
+  assert.equal(calls.length, 1);
   await account.signOut();
+  assert.equal(calls.length, 1);
   assert.equal(settings.isAuthenticated, true);
   assert.equal(
     account.authenticationError,

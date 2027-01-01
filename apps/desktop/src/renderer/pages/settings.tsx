@@ -62,6 +62,11 @@ function SettingsForm({ snapshot }: { snapshot: AppSnapshot }) {
       <Section icon="record" title="Recording defaults">
         <div className="stack stack--sm">
           <Switch
+            checked={preferences.efficientCapture}
+            label="Reduce CPU and file size (15 fps, up to 1920 px)"
+            onChange={(value) => update({ efficientCapture: value })}
+          />
+          <Switch
             checked={preferences.capturesSystemAudio}
             label="Capture system audio"
             onChange={(value) => update({ capturesSystemAudio: value })}

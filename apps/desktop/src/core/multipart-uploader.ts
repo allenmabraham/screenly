@@ -1,4 +1,6 @@
-import { open, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -16,6 +18,7 @@ import {
 } from "./http";
 import {
   type CompletedUploadPart,
+  type InitiateUploadResponse,
   type UploadAPIClient,
   UploadError,
 } from "./upload-api";
@@ -31,6 +34,8 @@ export type UploadRequest = {
   contentType: string;
   recorderName: string;
   signal?: AbortSignal;
+  removeOnSuccess?: boolean;
+  onQueued?: () => void;
   onInitiated?: (receipt: UploadReceipt) => void;
   onProgress?: (fraction: number) => void;
 };
@@ -60,50 +65,77 @@ export class MultipartUploader {
     this.partTimeoutMs = options.partTimeoutMs ?? 10 * 60_000;
   }
 
+  /** Persist the destination and local file even when the server is offline. */
+  async enqueue(client: UploadAPIClient, request: UploadRequest): Promise<UploadCheckpoint> {
+    const { filePath, contentType, recorderName } = request;
+    let file;
+    try {
+      file = await lstat(filePath);
+    } catch {
+      throw new UploadError("cannotReadRecording");
+    }
+    if (!file.isFile() || file.size <= 0) {
+      throw new UploadError("cannotReadRecording");
+    }
+
+    const existing = await this.checkpoints.find(filePath);
+    if (existing) {
+      if (!matchesDestination(existing, client)) {
+        throw new Error("Switch back to the original upload account and workspace.");
+      }
+      if (existing.sizeBytes !== file.size) {
+        throw new UploadError("cannotReadRecording");
+      }
+      return existing;
+    }
+    const checkpoint: UploadCheckpoint = {
+      queueID: randomUUID(),
+      filePath,
+      sizeBytes: file.size,
+      contentType,
+      recorderName,
+      serverURL: client.baseURL,
+      workspaceID: client.workspaceID,
+      accountKey: client.accountKey,
+      initiation: null,
+      completedParts: [],
+      uploadedBytes: 0,
+    };
+    await this.checkpoints.save(checkpoint);
+    return checkpoint;
+  }
+
   async upload(
     client: UploadAPIClient,
     request: UploadRequest,
   ): Promise<UploadReceipt> {
     const { filePath, signal } = request;
-    let fileSize: number;
-    try {
-      fileSize = (await stat(filePath)).size;
-    } catch {
-      throw new UploadError("cannotReadRecording");
-    }
-    if (fileSize <= 0) {
-      throw new UploadError("cannotReadRecording");
-    }
-
-    let checkpoint = await this.checkpoints.find(
-      filePath,
-      client.baseURL,
-      client.workspaceID,
-    );
-    if (!checkpoint) {
-      const initiation = await this.withRetry(signal, () =>
+    const checkpoint = await this.enqueue(client, request);
+    request.onQueued?.();
+    throwIfCancelled(signal);
+    const fileSize = checkpoint.sizeBytes;
+    if (!checkpoint.initiation) {
+      checkpoint.initiation = await this.withRetry(signal, () =>
         client.initiate(
           {
             fileName: path.basename(filePath),
-            contentType: request.contentType,
+            contentType: checkpoint.contentType,
             sizeBytes: fileSize,
-            recorderName: request.recorderName,
+            recorderName: checkpoint.recorderName,
           },
           signal,
         ),
       );
-      checkpoint = {
-        filePath,
-        contentType: request.contentType,
-        serverURL: client.baseURL,
-        workspaceID: client.workspaceID,
-        initiation,
-        completedParts: [],
-        uploadedBytes: 0,
-      };
-      await this.checkpoints.save(checkpoint);
+      try {
+        await this.checkpoints.save(checkpoint);
+      } catch (error) {
+        // The pending record is still durable. Don't leave an untracked upload.
+        await client.discard(checkpoint.initiation.videoId, signal).catch(() => undefined);
+        throw error;
+      }
     }
 
+    throwIfCancelled(signal);
     const { initiation } = checkpoint;
     const receipt: UploadReceipt = {
       videoId: initiation.videoId,
@@ -113,9 +145,13 @@ export class MultipartUploader {
     request.onInitiated?.(receipt);
     request.onProgress?.(progressFraction(checkpoint.uploadedBytes, fileSize));
 
-    const handle = await open(filePath, "r");
+    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
-      await this.uploadRemainingParts(client, checkpoint, handle, fileSize, request);
+      const file = await handle.stat();
+      if (!file.isFile() || file.size !== checkpoint.sizeBytes) {
+        throw new UploadError("cannotReadRecording");
+      }
+      await this.uploadRemainingParts(client, checkpoint, initiation, handle, request);
     } finally {
       await handle.close();
     }
@@ -123,7 +159,11 @@ export class MultipartUploader {
     await this.withRetry(signal, () =>
       client.complete(initiation.videoId, checkpoint.completedParts, signal),
     );
-    await this.checkpoints.remove(initiation.videoId);
+    if (request.removeOnSuccess) {
+      // Keep the checkpoint until local cleanup succeeds. Complete is idempotent.
+      await rm(filePath, { force: true });
+    }
+    await this.checkpoints.remove(checkpoint.queueID);
     request.onProgress?.(1);
     return receipt;
   }
@@ -132,44 +172,49 @@ export class MultipartUploader {
     const checkpoints = await this.checkpoints.all();
     const pending: UploadCheckpoint[] = [];
     for (const checkpoint of checkpoints) {
-      if (!matchesDestination(checkpoint, client.baseURL, client.workspaceID)) {
+      if (!matchesDestination(checkpoint, client)) {
         continue;
       }
       try {
-        await stat(checkpoint.filePath);
-        pending.push(checkpoint);
-      } catch {
-        await this.checkpoints.remove(checkpoint.initiation.videoId);
+        await lstat(checkpoint.filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          await this.checkpoints.remove(checkpoint.queueID);
+          continue;
+        }
       }
+      pending.push(checkpoint);
     }
     return pending;
   }
 
-  async discard(client: UploadAPIClient, filePath: string) {
-    const checkpoint = await this.checkpoints.find(
-      filePath,
-      client.baseURL,
-      client.workspaceID,
-    );
+  async discard(client: UploadAPIClient, filePath: string, removeRecording = false) {
+    const checkpoint = await this.checkpoints.find(filePath);
+    if (checkpoint && !matchesDestination(checkpoint, client)) {
+      throw new Error("Switch back to the original upload account and workspace.");
+    }
+    if (removeRecording) {
+      await rm(filePath, { force: true });
+    }
     if (!checkpoint) {
       return;
     }
-    try {
-      await client.discard(checkpoint.initiation.videoId);
-    } catch {
+    await this.checkpoints.remove(checkpoint.queueID);
+    if (checkpoint.initiation) {
       // The server expires abandoned multipart uploads; local cleanup wins.
+      await client.discard(checkpoint.initiation.videoId, AbortSignal.timeout(5_000))
+        .catch(() => undefined);
     }
-    await this.checkpoints.remove(checkpoint.initiation.videoId);
   }
 
   private async uploadRemainingParts(
     client: UploadAPIClient,
     checkpoint: UploadCheckpoint,
+    initiation: InitiateUploadResponse,
     handle: Awaited<ReturnType<typeof open>>,
-    fileSize: number,
     request: UploadRequest,
   ) {
-    const { initiation } = checkpoint;
+    const fileSize = checkpoint.sizeBytes;
     const { signal } = request;
 
     for (
@@ -195,10 +240,6 @@ export class MultipartUploader {
 
       for (const partNumber of partNumbers) {
         throwIfCancelled(signal);
-        const signedURL = signedByNumber.get(partNumber);
-        if (!signedURL) {
-          throw new UploadError("invalidPartResponse");
-        }
         const data = await readPart(
           handle,
           partNumber,
@@ -209,9 +250,26 @@ export class MultipartUploader {
           throw new UploadError("invalidPartResponse");
         }
 
-        const etag = await this.withRetry(signal, () =>
-          this.uploadPart(data, signedURL, signal),
-        );
+        const etag = await this.withRetry(signal, async () => {
+          if (!signedByNumber.has(partNumber)) {
+            const refreshed = await client.signParts(initiation.videoId, [partNumber], signal);
+            for (const part of refreshed) {
+              signedByNumber.set(part.partNumber, part.url);
+            }
+          }
+          const url = signedByNumber.get(partNumber);
+          if (!url) {
+            throw new UploadError("invalidPartResponse");
+          }
+          try {
+            throwIfCancelled(signal);
+            return await this.uploadPart(data, url, signal);
+          } catch (error) {
+            // A whole batch can expire during a long transfer. Re-sign on retry.
+            signedByNumber.clear();
+            throw error;
+          }
+        });
         const completed: CompletedUploadPart = { partNumber, etag };
         checkpoint.completedParts = [...checkpoint.completedParts, completed];
         checkpoint.uploadedBytes += data.byteLength;
@@ -230,12 +288,15 @@ export class MultipartUploader {
   ) {
     const response = await this.fetchImpl(url, {
       method: "PUT",
+      redirect: "error",
+      credentials: "omit",
       body: data,
       signal: withTimeout(signal, this.partTimeoutMs),
     });
     const etag = response.headers.get("etag");
+    await response.body?.cancel().catch(() => undefined);
     if (!response.ok || !etag) {
-      throw new UploadError("invalidPartResponse");
+      throw new UploadError("invalidPartResponse", undefined, response.status);
     }
     return etag;
   }
@@ -284,16 +345,19 @@ async function readPart(
       offset + bytesRead,
     );
     if (result.bytesRead === 0) {
-      break;
+      throw new UploadError("cannotReadRecording");
     }
     bytesRead += result.bytesRead;
   }
-  return bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+  return buffer;
 }
 
 function isRetryable(error: unknown) {
-  if (error instanceof UploadError && error.kind === "server") {
+  if (error instanceof UploadError) {
     const status = error.status ?? 0;
+    if (error.kind === "invalidPartResponse" && [400, 401, 403].includes(status)) {
+      return true;
+    }
     return status === 408 || status === 429 || status >= 500;
   }
   return true;

@@ -38,7 +38,7 @@ enum RecordingState: Equatable {
 
     var isActive: Bool {
         switch self {
-        case .countdown, .recording, .paused, .finishing:
+        case .preparing, .countdown, .recording, .paused, .finishing:
             true
         default:
             false

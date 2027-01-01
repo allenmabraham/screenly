@@ -3,8 +3,20 @@ import Foundation
 
 @MainActor
 final class RecorderSettings: ObservableObject {
-    static let productionServerURL =
-        "https://screenly-web-271658039719.us-central1.run.app"
+    static let productionServerURL: String = {
+        let configured = Bundle.main.object(forInfoDictionaryKey: "ScreenlyServerURL") as? String
+        guard let value = configured?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.contains("$("), !value.contains("${"),
+              let url = URL(string: value),
+              let scheme = url.scheme?.lowercased(), scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil,
+              url.path.isEmpty || url.path == "/" else {
+            return "https://screenly-web-271658039719.us-central1.run.app"
+        }
+        return value
+    }()
 
     private enum Key {
         static let serverURL = "serverURL"
@@ -18,6 +30,7 @@ final class RecorderSettings: ObservableObject {
         static let hotkey = "hotkey"
         static let apiToken = "apiToken"
         static let sessionToken = "userSessionToken"
+        static let userID = "authUserID"
         static let username = "authUsername"
         static let email = "authEmail"
         static let workspaces = "authWorkspaces"
@@ -66,6 +79,7 @@ final class RecorderSettings: ObservableObject {
 
     @Published private(set) var apiToken: String
     @Published private(set) var sessionToken: String
+    @Published private(set) var userID: String?
     @Published private(set) var username: String
     @Published private(set) var email: String
     @Published private(set) var availableWorkspaces: [AuthWorkspace]
@@ -78,7 +92,7 @@ final class RecorderSettings: ObservableObject {
         serverURL = defaults.object(forKey: Key.serverURL) == nil
             ? Self.productionServerURL
             : defaults.string(forKey: Key.serverURL) ?? ""
-        recorderName = defaults.string(forKey: Key.recorderName) ?? NSFullUserName()
+        recorderName = defaults.string(forKey: Key.recorderName) ?? "Screenly user"
         capturesSystemAudio =
             (defaults.object(forKey: Key.capturesSystemAudio) as? Bool) ?? true
         capturesMicrophone =
@@ -102,6 +116,7 @@ final class RecorderSettings: ObservableObject {
         sessionExpiresAt = defaults.object(forKey: Key.sessionExpiresAt) as? Date
         let storedSessionToken = KeychainStore.string(for: Key.sessionToken)
         sessionToken = storedSessionToken
+        userID = storedSessionToken.isEmpty ? nil : defaults.string(forKey: Key.userID)
 
         if !storedSessionToken.isEmpty, let storedWorkspaceID {
             apiToken = KeychainStore.string(
@@ -244,6 +259,7 @@ final class RecorderSettings: ObservableObject {
         }
 
         sessionToken = ""
+        userID = nil
         apiToken = ""
         username = ""
         email = ""
@@ -252,6 +268,7 @@ final class RecorderSettings: ObservableObject {
         activeWorkspaceName = nil
         sessionExpiresAt = nil
         for key in [
+            Key.userID,
             Key.username,
             Key.email,
             Key.workspaces,
@@ -274,6 +291,8 @@ final class RecorderSettings: ObservableObject {
     }
 
     private func applyUser(_ user: AuthUser) {
+        userID = user.id
+        defaults.set(user.id, forKey: Key.userID)
         username = user.username
         email = user.email
         defaults.set(user.username, forKey: Key.username)

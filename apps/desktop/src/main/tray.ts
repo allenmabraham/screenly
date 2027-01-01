@@ -106,7 +106,7 @@ export class AppTray {
         items.push({ label: "Finalizing recording…", enabled: false });
         break;
       case "uploading":
-        items.push({ label: "Uploading · link copied", enabled: false });
+        items.push({ label: state.linkCopied ? "Uploading · team link copied" : "Preparing upload…", enabled: false });
         break;
       case "uploaded":
         items.push(
@@ -116,12 +116,20 @@ export class AppTray {
         );
         break;
       case "failed":
-        items.push(
-          { label: "Something went wrong", enabled: false },
-          { label: "Retry upload", click: actions.retryUpload },
-          { label: "Dismiss", click: actions.reset },
-        );
+        items.push({ label: "Something went wrong", enabled: false });
+        if (state.canRetry) {
+          items.push(
+            { label: "Retry upload", click: actions.retryUpload },
+            { label: "Manage saved recording", click: actions.openControlCenter },
+          );
+        } else {
+          items.push({ label: "Dismiss", click: actions.reset });
+        }
         break;
+      default: {
+        const unexpected: never = state;
+        throw new Error(`Unknown recording state: ${unexpected}`);
+      }
     }
 
     items.push(
@@ -151,8 +159,16 @@ function tooltip(snapshot: AppSnapshot) {
       return `Screenly · Uploading ${Math.round(state.progress * 100)}%`;
     case "failed":
       return "Screenly · Upload failed";
-    default:
+    case "idle":
+    case "preparing":
+    case "countdown":
+    case "finishing":
+    case "uploaded":
       return `Screenly · ${snapshot.hotkey.label} to record`;
+    default: {
+      const unexpected: never = state;
+      throw new Error(`Unknown recording state: ${unexpected}`);
+    }
   }
 }
 

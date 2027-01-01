@@ -13,10 +13,15 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
     )
     private let cameraLock = NSLock()
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private let outputColorSpace = CGColorSpaceCreateDeviceRGB()
 
     private var stream: SCStream?
+    private var outputs: [SCStreamOutputType] = []
+    private var acceptingSamples = false
     private var cameraSession: AVCaptureSession?
+    private var cameraErrorObserver: NSObjectProtocol?
     private var writer: AVAssetWriter?
+    private var writerObservation: NSKeyValueObservation?
     private var videoInput: AVAssetWriterInput?
     private var systemAudioInput: AVAssetWriterInput?
     private var microphoneInput: AVAssetWriterInput?
@@ -40,25 +45,28 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         onError: @escaping @Sendable (Error) -> Void,
         onCameraFrame: @escaping @Sendable (CGImage) -> Void
     ) async throws {
-        resetForNewRecording()
         self.onError = onError
         self.onCameraFrame = onCameraFrame
         webcamFrame = options.webcamFrame
         includesWebcam = options.showsWebcam
-        var didStart = false
-        defer {
-            if !didStart {
-                writer?.cancelWriting()
-                cameraSession?.stopRunning()
-                try? FileManager.default.removeItem(at: outputURL)
-                releaseCaptureResources()
-            }
+        do {
+            try await startCapture(target: target, options: options, outputURL: outputURL)
+        } catch {
+            await cancel()
+            throw error
         }
+    }
 
+    private func startCapture(
+        target: CaptureTarget,
+        options: RecordingOptions,
+        outputURL: URL
+    ) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: true
         )
+        try Task.checkCancellation()
         let capture = try makeCaptureConfiguration(
             target: target,
             content: content,
@@ -78,34 +86,28 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
             configuration: capture.configuration,
             delegate: self
         )
-        try stream.addStreamOutput(
-            self,
-            type: .screen,
-            sampleHandlerQueue: captureQueue
-        )
-        if options.capturesSystemAudio {
-            try stream.addStreamOutput(
-                self,
-                type: .audio,
-                sampleHandlerQueue: captureQueue
-            )
-        }
-        if options.capturesMicrophone {
-            try stream.addStreamOutput(
-                self,
-                type: .microphone,
-                sampleHandlerQueue: captureQueue
-            )
-        }
         self.stream = stream
+        var requested: [SCStreamOutputType] = [.screen]
+        if options.capturesSystemAudio { requested.append(.audio) }
+        if options.capturesMicrophone { requested.append(.microphone) }
+        for type in requested {
+            try stream.addStreamOutput(self, type: type, sampleHandlerQueue: captureQueue)
+            outputs.append(type)
+        }
 
         if options.showsWebcam {
             try configureCamera(deviceID: options.cameraDeviceID)
         }
 
+        try Task.checkCancellation()
+        captureQueue.sync { acceptingSamples = true }
         try await stream.startCapture()
+        try Task.checkCancellation()
         cameraSession?.startRunning()
-        didStart = true
+        if let cameraSession, !cameraSession.isRunning {
+            throw CaptureError.cameraUnavailable
+        }
+        try Task.checkCancellation()
     }
 
     func setPaused(_ shouldPause: Bool) {
@@ -120,16 +122,58 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    func stop() async throws -> URL {
-        if let stream {
-            try await stream.stopCapture()
+    // The controller owns one engine per capture and awaits startup before teardown.
+    private func stopSources() async {
+        if let cameraErrorObserver {
+            NotificationCenter.default.removeObserver(cameraErrorObserver)
+            self.cameraErrorObserver = nil
+        }
+        cameraSession?.outputs.forEach {
+            ($0 as? AVCaptureVideoDataOutput)?.setSampleBufferDelegate(nil, queue: nil)
         }
         cameraSession?.stopRunning()
+        cameraSession = nil
+        cameraQueue.sync { onCameraFrame = nil }
 
+        if let stream {
+            // An interrupted stream can already be stopped. Still detach every
+            // output and drain pending samples before touching the writer.
+            try? await stream.stopCapture()
+            for type in outputs {
+                try? stream.removeStreamOutput(self, type: type)
+            }
+            outputs.removeAll()
+            self.stream = nil
+        }
+        captureQueue.sync {
+            acceptingSamples = false
+            latestCameraBuffer = nil
+            onError = nil
+            writerObservation = nil
+        }
+    }
+
+    func cancel() async {
+        await stopSources()
+        captureQueue.sync {
+            if writer?.status == .writing { writer?.cancelWriting() }
+            releaseWriter()
+        }
+    }
+
+    func stop() async throws -> URL {
+        await stopSources()
         return try await withCheckedThrowingContinuation { continuation in
-            captureQueue.async { [weak self] in
-                guard let self, let writer else {
+            captureQueue.async { [self] in
+                guard let writer else {
+                    releaseWriter()
                     continuation.resume(throwing: CaptureError.writerUnavailable)
+                    return
+                }
+                guard writer.status == .writing, firstPresentationTime != nil else {
+                    if writer.status == .writing { writer.cancelWriting() }
+                    releaseWriter()
+                    continuation.resume(throwing: writer.error ?? CaptureError.writerFailed)
                     return
                 }
 
@@ -143,7 +187,7 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
                     let outputURL = finalizer.writer.outputURL
                     let error = finalizer.writer.error
                     captureQueue.async {
-                        self.releaseCaptureResources()
+                        self.releaseWriter()
                         if status == .completed {
                             continuation.resume(returning: outputURL)
                         } else {
@@ -157,29 +201,12 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    private func resetForNewRecording() {
-        releaseCaptureResources()
-        firstPresentationTime = nil
-        accumulatedPauseDuration = .zero
-        pauseStartedAt = nil
-        paused = false
-        outputSize = .zero
-        includesWebcam = false
-        cameraLock.lock()
-        latestCameraBuffer = nil
-        cameraLock.unlock()
-    }
-
-    private func releaseCaptureResources() {
-        stream = nil
-        cameraSession = nil
+    private func releaseWriter() {
         writer = nil
         videoInput = nil
         systemAudioInput = nil
         microphoneInput = nil
         pixelBufferAdaptor = nil
-        onError = nil
-        onCameraFrame = nil
     }
 
     private func makeCaptureConfiguration(
@@ -254,7 +281,8 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         configuration.width = Int(outputSize.width)
         configuration.height = Int(outputSize.height)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        configuration.queueDepth = 6
+        // Three 4K BGRA frames already need about 95 MiB of pixel storage.
+        configuration.queueDepth = 3
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.showsCursor = true
         configuration.capturesAudio = options.capturesSystemAudio
@@ -284,7 +312,6 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         includesSystemAudio: Bool,
         includesMicrophone: Bool
     ) throws {
-        try? FileManager.default.removeItem(at: outputURL)
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
 
         let pixels = outputSize.width * outputSize.height
@@ -322,10 +349,10 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         )
 
         if includesSystemAudio {
-            systemAudioInput = addAudioInput(to: writer, channels: 2)
+            systemAudioInput = try addAudioInput(to: writer, channels: 2)
         }
         if includesMicrophone {
-            microphoneInput = addAudioInput(to: writer, channels: 1)
+            microphoneInput = try addAudioInput(to: writer, channels: 1)
         }
 
         guard writer.startWriting() else {
@@ -333,6 +360,11 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         }
 
         self.writer = writer
+        writerObservation = writer.observe(\.status, options: [.new]) { [weak self] writer, _ in
+            guard writer.status == .failed else { return }
+            let error = writer.error ?? CaptureError.writerFailed
+            self?.captureQueue.async { [weak self] in self?.report(error) }
+        }
         self.videoInput = videoInput
         pixelBufferAdaptor = adaptor
     }
@@ -340,7 +372,7 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
     private func addAudioInput(
         to writer: AVAssetWriter,
         channels: Int
-    ) -> AVAssetWriterInput? {
+    ) throws -> AVAssetWriterInput {
         let input = AVAssetWriterInput(
             mediaType: .audio,
             outputSettings: [
@@ -352,7 +384,7 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
         )
         input.expectsMediaDataInRealTime = true
         guard writer.canAdd(input) else {
-            return nil
+            throw CaptureError.cannotAddAudioTrack
         }
         writer.add(input)
         return input
@@ -385,13 +417,20 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey as String:
                 kCVPixelFormatType_32BGRA
         ]
-        output.setSampleBufferDelegate(self, queue: cameraQueue)
         guard session.canAddOutput(output) else {
             throw CaptureError.cameraUnavailable
         }
+        output.setSampleBufferDelegate(self, queue: cameraQueue)
         session.addOutput(output)
         session.commitConfiguration()
         cameraSession = session
+        cameraErrorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            self?.captureQueue.async { [weak self] in self?.report(CaptureError.cameraUnavailable) }
+        }
     }
 
     private func appendScreenSample(_ sampleBuffer: CMSampleBuffer) {
@@ -434,7 +473,7 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
             composedImage,
             to: outputBuffer,
             bounds: CGRect(origin: .zero, size: outputSize),
-            colorSpace: CGColorSpaceCreateDeviceRGB()
+            colorSpace: outputColorSpace
         )
         if !pixelBufferAdaptor.append(outputBuffer, withPresentationTime: adjustedTime) {
             report(writer.error ?? CaptureError.writerFailed)
@@ -604,7 +643,9 @@ final class CaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private func report(_ error: Error) {
+        acceptingSamples = false
         onError?(error)
+        onError = nil
     }
 }
 
@@ -614,6 +655,7 @@ extension CaptureEngine: SCStreamOutput, SCStreamDelegate {
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of outputType: SCStreamOutputType
     ) {
+        guard acceptingSamples else { return }
         switch outputType {
         case .screen:
             appendScreenSample(sampleBuffer)
@@ -627,7 +669,7 @@ extension CaptureEngine: SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        report(error)
+        captureQueue.async { [weak self] in self?.report(error) }
     }
 }
 
@@ -666,6 +708,7 @@ private final class AssetWriterFinalizer: @unchecked Sendable {
 
 enum CaptureError: LocalizedError {
     case cameraUnavailable
+    case cannotAddAudioTrack
     case cannotAddVideoTrack
     case targetUnavailable
     case writerFailed
@@ -675,6 +718,8 @@ enum CaptureError: LocalizedError {
         switch self {
         case .cameraUnavailable:
             "The selected camera is unavailable."
+        case .cannotAddAudioTrack:
+            "The recording encoder could not create the selected audio track."
         case .cannotAddVideoTrack:
             "The recording encoder could not create a video track."
         case .targetUnavailable:

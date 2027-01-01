@@ -51,16 +51,21 @@ struct OnboardingView: View {
                     } openSettings: {
                         appModel.permissions.openScreenSettings()
                     }
-                    PermissionRow(
-                        title: "Microphone",
-                        detail: "Required when microphone audio is enabled.",
-                        isGranted: appModel.permissions.microphoneStatus == .authorized
-                    ) {
-                        Task {
-                            await appModel.permissions.requestMicrophone()
+                    Toggle("Record microphone audio", isOn: $appModel.settings.capturesMicrophone)
+                        .toggleStyle(.switch)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if appModel.settings.capturesMicrophone {
+                        PermissionRow(
+                            title: "Microphone",
+                            detail: "Turn off microphone audio to continue without access.",
+                            isGranted: appModel.permissions.microphoneStatus == .authorized
+                        ) {
+                            Task {
+                                await appModel.permissions.requestMicrophone()
+                            }
+                        } openSettings: {
+                            appModel.permissions.openMicrophoneSettings()
                         }
-                    } openSettings: {
-                        appModel.permissions.openMicrophoneSettings()
                     }
                     PermissionRow(
                         title: "Camera",
@@ -112,8 +117,9 @@ struct OnboardingView: View {
     }
 
     private var canFinish: Bool {
-        appModel.permissions.canRecordScreen &&
-            appModel.permissions.microphoneStatus == .authorized &&
+        appModel.permissions.hasRequiredPermissions(
+            capturesMicrophone: appModel.settings.capturesMicrophone
+        ) &&
             appModel.settings.isServerConfigured &&
             !appModel.isAuthenticating
     }

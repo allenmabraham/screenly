@@ -23,6 +23,13 @@ function Onboarding() {
 
       <section className="card stack">
         <h2 className="section-title">Screenly account</h2>
+        <p className="muted small">Server: {URL.parse(snapshot.preferences.serverURL)?.origin ?? "Not configured"}</p>
+        {snapshot.secretStorage === "weak" && (
+          <p className="small" role="status">
+            Secure device storage is unavailable. Sign-in tokens may only have file protection.
+            {platform === "linux" && " Set up GNOME Keyring or KWallet before signing in."}
+          </p>
+        )}
         <AuthenticationPanel snapshot={snapshot} />
       </section>
 

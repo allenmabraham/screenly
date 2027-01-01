@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { RecordingController, type RecordingHooks } from "../main/recording-controller";
+import { DEFAULT_WEBCAM_FRAME } from "./capture-geometry";
 import { UploadCheckpointStore } from "./checkpoint-store";
 import { CancellationError, type FetchLike } from "./http";
 import { MultipartUploader } from "./multipart-uploader";
+import { canChangeAuthentication } from "./recording-state";
+import { RecorderSettings } from "./settings";
 import { UploadAPIClient, UploadError } from "./upload-api";
-import { jsonResponse } from "./test-support";
+import { jsonResponse, MemoryPreferences, MemoryVault } from "./test-support";
 
 const VIDEO_ID = "3f1b0f5e-8d4c-4d8e-9a57-3c1d6f0b2a11";
 const SERVER = "https://video.example.com";
@@ -20,6 +25,10 @@ class FakeScreenly {
   initiateBody: Record<string, unknown> | null = null;
   failPartAttempts = new Map<number, number>();
   initiateStatus = 201;
+  onInitiate?: () => Promise<void>;
+  signCount = 0;
+  rejectedSignature = 0;
+  attemptedSignatures: number[] = [];
   onPartUploaded: ((partNumber: number) => void) | null = null;
 
   constructor(private readonly partSize: number, private readonly partCount: number) {}
@@ -31,6 +40,7 @@ class FakeScreenly {
 
     if (pathname === "/api/uploads" && method === "POST") {
       this.initiateBody = JSON.parse(String(init?.body));
+      await this.onInitiate?.();
       if (this.initiateStatus !== 201) {
         return jsonResponse(this.initiateStatus, {
           error: { message: "Recorder token revoked." },
@@ -46,17 +56,23 @@ class FakeScreenly {
       });
     }
     if (pathname === `/api/uploads/${VIDEO_ID}/parts`) {
+      this.signCount++;
       const { partNumbers } = JSON.parse(String(init?.body)) as {
         partNumbers: number[];
       };
       return jsonResponse(200, {
         parts: partNumbers.map((partNumber) => ({
           partNumber,
-          url: `https://storage.example.com/part/${partNumber}`,
+          url: `https://storage.example.com/part/${partNumber}?signature=${this.signCount}`,
         })),
       });
     }
     if (pathname.startsWith("/part/") && method === "PUT") {
+      const signature = Number(new URL(url).searchParams.get("signature"));
+      this.attemptedSignatures.push(signature);
+      if (signature <= this.rejectedSignature) {
+        return new Response(null, { status: 403 });
+      }
       const partNumber = Number(pathname.split("/").at(-1));
       const failures = this.failPartAttempts.get(partNumber) ?? 0;
       if (failures > 0) {
@@ -285,4 +301,236 @@ test("discarding an upload aborts it on the server and removes its checkpoint", 
   } finally {
     await context.cleanup();
   }
+});
+
+test("persists before initiation and resumes offline work with the original metadata", async (t) => {
+  const context = await setup(1_500, 1_000);
+  t.after(context.cleanup);
+  const { uploader, client, server, store, filePath, checkpointDirectory } = context;
+  const request = { filePath, contentType: "video/mp4", recorderName: "Ada" };
+  server.initiateStatus = 401;
+  let observed = false;
+  server.onInitiate = async () => {
+    const records = await store.all();
+    observed = records.length === 1 && records[0]?.initiation === null;
+    assert.ok(!JSON.stringify(records).includes("recorder-token"));
+  };
+  await assert.rejects(uploader.upload(client, request), /revoked/);
+  assert.ok(observed);
+  const restarted = new MultipartUploader(new UploadCheckpointStore(checkpointDirectory), server.fetch);
+  server.initiateStatus = 201;
+  const pending = await restarted.pendingFiles(client);
+  assert.equal(pending.length, 1);
+  await restarted.upload(client, { ...request, recorderName: "Grace" });
+  assert.equal(server.initiateBody?.recorderName, "Ada");
+  assert.deepEqual(await store.all(), []);
+});
+
+test("manual tokens are isolated, null workspace isn't a wildcard, and discard is local before initiation", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { filePath, uploader, server, store } = context;
+  const request = { filePath, contentType: "video/mp4", recorderName: "Ada" };
+  const manual = { baseURL: SERVER, token: "manual", workspaceID: null };
+  const client = new UploadAPIClient(manual, server.fetch);
+  await uploader.enqueue(client, request);
+  for (const config of [
+    { ...manual, token: "different" },
+    { ...manual, workspaceID: "workspace-1" },
+    { ...manual, baseURL: "https://other.example.com" },
+  ]) {
+    const other = new UploadAPIClient(config, server.fetch);
+    assert.deepEqual(await uploader.pendingFiles(other), []);
+    await assert.rejects(uploader.upload(other, request), /original upload account/);
+    await assert.rejects(uploader.discard(other, filePath, true), /original upload account/);
+  }
+  assert.equal((await uploader.pendingFiles(client)).length, 1);
+  await uploader.discard(client, filePath, true);
+  assert.deepEqual(await store.all(), []);
+  assert.deepEqual(server.requests, []);
+  assert.deepEqual(await readdir(context.directory), ["Uploads"]);
+});
+
+test("a token rotation within an account is safe but a different member cannot adopt its recording", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { filePath, uploader, server } = context;
+  const client = (accountID: string, token: string) =>
+    new UploadAPIClient({ baseURL: SERVER, workspaceID: "team", accountID, token }, server.fetch);
+  await uploader.enqueue(client("ada", "first"), { filePath, contentType: "video/mp4", recorderName: "Ada" });
+  assert.equal((await uploader.pendingFiles(client("ada", "new"))).length, 1);
+  assert.deepEqual(await uploader.pendingFiles(client("another", "first")), []);
+});
+
+test("refreshes an expired batch before another PUT, and bounds permanent signature failures", async (t) => {
+  const context = await setup(1_500, 1_000);
+  t.after(context.cleanup);
+  const { uploader, client, filePath, server } = context;
+  const request = { filePath, contentType: "video/mp4", recorderName: "Ada" };
+  server.rejectedSignature = 4;
+  await assert.rejects(uploader.upload(client, request), /Object storage/);
+  assert.deepEqual(server.attemptedSignatures, [1, 2, 3, 4]);
+  server.rejectedSignature = 5;
+  await uploader.upload(client, request);
+  assert.deepEqual(server.attemptedSignatures, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(server.reassembled(), context.contents);
+});
+
+test("missing media is pruned and a changed file is never uploaded", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { filePath, uploader, server, client, store } = context;
+  const request = { filePath, contentType: "video/mp4", recorderName: "Ada" };
+  await uploader.enqueue(client, request);
+  await writeFile(filePath, "changed");
+  await assert.rejects(uploader.upload(client, request), /could not be read/);
+  assert.deepEqual(server.requests, []);
+  await rm(filePath);
+  assert.deepEqual(await uploader.pendingFiles(client), []);
+  assert.deepEqual(await store.all(), []);
+});
+
+function recoveryController(context: Awaited<ReturnType<typeof setup>>, createCapture: RecordingHooks["createCapture"]) {
+  const settings = new RecorderSettings(new MemoryPreferences(), new MemoryVault(), { recorderName: "Ada" });
+  settings.useManualConfiguration(SERVER, "manual");
+  const client = new UploadAPIClient({ baseURL: SERVER, token: "manual", workspaceID: null }, context.server.fetch);
+  const controller = new RecordingController(
+    settings, context.uploader, context.server.fetch, context.directory, {
+      createCapture,
+      onShareLink: () => undefined,
+      checkMediaAccess: () => null,
+    },
+  );
+  const enqueue = async () => {
+    const filePath = path.join(context.directory, `${randomUUID()}.mp4`);
+    await writeFile(filePath, context.contents);
+    return context.uploader.enqueue(client, { filePath, contentType: "video/mp4", recorderName: "Ada" });
+  };
+  return { controller, enqueue, settings };
+}
+
+const fakeCapture: RecordingHooks["createCapture"] = () => ({
+  prepare: async () => { throw new Error("No capture expected."); },
+  pause: async () => undefined,
+  resume: async () => undefined,
+  start: async () => undefined,
+  stop: async () => 100,
+  dispose: async () => undefined,
+  updateWebcamFrame: () => undefined,
+});
+
+test("restoration drains past failures, then retries or discards each failure without losing media", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { controller, enqueue } = recoveryController(context, fakeCapture);
+  const { server, store } = context;
+  await Promise.all([enqueue(), enqueue(), enqueue()]);
+  let attempts = 0;
+  server.onInitiate = async () => { server.initiateStatus = ++attempts === 2 ? 201 : 401; };
+  await Promise.all([controller.resumePendingUploads(), controller.resumePendingUploads()]);
+  assert.equal(attempts, 3);
+  assert.equal((await store.all()).length, 2);
+  const failed = controller.state;
+  assert.ok(failed.kind === "failed" && failed.canRetry && failed.failedCount === 2);
+  assert.ok(canChangeAuthentication(failed));
+  controller.reset();
+  assert.equal(controller.state, failed);
+  server.onInitiate = undefined;
+  server.initiateStatus = 201;
+  const retried = new Promise<void>((resolve) => {
+    const unsubscribe = controller.onChange(() => {
+      if (controller.state.kind === "failed" && controller.state.failedCount === 1) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+  controller.retryUpload();
+  await retried;
+  assert.equal((await store.all()).length, 1);
+  await controller.discard();
+  assert.deepEqual(controller.state, { kind: "idle" });
+  assert.deepEqual(await store.all(), []);
+  assert.deepEqual((await readdir(context.directory)).sort(), ["Uploads", "recording.mp4"]);
+});
+
+test("sign-out hides failures and only the original manual token resumes them", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { controller, enqueue, settings } = recoveryController(context, fakeCapture);
+  await enqueue();
+  context.server.initiateStatus = 401;
+  await controller.resumePendingUploads();
+  settings.clearAuthentication();
+  await controller.resumePendingUploads();
+  assert.deepEqual(controller.state, { kind: "idle" });
+  settings.useManualConfiguration(SERVER, "another");
+  await controller.resumePendingUploads();
+  assert.equal(context.server.requests.length, 1);
+  settings.useManualConfiguration(SERVER, "manual");
+  context.server.initiateStatus = 201;
+  await controller.resumePendingUploads();
+  assert.equal(controller.state.kind, "uploaded");
+  assert.deepEqual(await context.store.all(), []);
+});
+
+test("shutdown waits for a successful part checkpoint and does not start more uploads", async (t) => {
+  const context = await setup(200, 100);
+  t.after(context.cleanup);
+  const { controller, enqueue } = recoveryController(context, fakeCapture);
+  await Promise.all([enqueue(), enqueue()]);
+  let quitting: Promise<void> | undefined;
+  context.server.onPartUploaded = () => { quitting = controller.shutdown(); };
+  await controller.resumePendingUploads();
+  await quitting;
+  const records = await context.store.all();
+  assert.deepEqual(records.map((record) => record.completedParts.length), [1, 0]);
+  assert.equal(context.server.requests.filter((request) => request.startsWith("PUT")).length, 1);
+  assert.equal(context.server.completedParts, null);
+});
+
+test("quit during finalization waits for a durable queue entry without initiating an upload", async (t) => {
+  const context = await setup(100, 100);
+  t.after(context.cleanup);
+  const { controller } = recoveryController(context, (onEvent) => ({
+    ...fakeCapture(onEvent),
+    prepare: async (config, basePath) => {
+      const filePath = `${basePath}.webm`;
+      await writeFile(filePath, context.contents);
+      return {
+        filePath,
+        size: config.requestedSize,
+        format: { mimeType: "video/webm", contentType: "video/webm", extension: ".webm" },
+      };
+    },
+  }));
+  t.after(() => controller.shutdown());
+  const started = new Promise<void>((resolve) => {
+    const unsubscribe = controller.onChange(() => {
+      if (controller.state.kind === "recording") {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+  controller.start({
+    requires: { microphone: false, camera: false },
+    prepareConfig: async () => ({
+      sourceId: "screen:0",
+      requestedSize: { width: 1280, height: 720 },
+      crop: null,
+      systemAudio: false,
+      microphone: null,
+      camera: null,
+      webcamFrame: DEFAULT_WEBCAM_FRAME,
+    }),
+  });
+  await started;
+  controller.stop();
+  assert.equal(controller.state.kind, "finishing");
+  await controller.shutdown();
+  const [record] = await context.store.all();
+  assert.equal(record?.initiation, null);
+  assert.equal(record?.contentType, "video/webm");
+  assert.deepEqual(context.server.requests, []);
 });

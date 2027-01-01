@@ -54,6 +54,10 @@ struct RecordingSetupView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
+                Text(audioSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 if settings.capturesMicrophone || settings.showsWebcam {
                     HStack(spacing: 14) {
                         if settings.capturesMicrophone {
@@ -77,6 +81,13 @@ struct RecordingSetupView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .glassCard(cornerRadius: 12)
 
+            Label(
+                "Your team can watch. Stop copies the team link and opens it in your browser.",
+                systemImage: "person.2"
+            )
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+
             if let errorMessage = sources.errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
                     .font(.caption)
@@ -97,6 +108,23 @@ struct RecordingSetupView: View {
                     }
                     .glassButton()
                 }
+            }
+            if settings.showsWebcam, permissions.cameraStatus != .authorized {
+                HStack {
+                    Label("Camera permission is required.", systemImage: "video.slash")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    if permissions.cameraStatus == .notDetermined {
+                        Button("Allow Camera") { Task { await permissions.requestCamera() } }
+                    } else {
+                        Button("Open Camera Settings") { permissions.openCameraSettings() }
+                    }
+                }
+            }
+            if case .uploading = controller.state {
+                Text("Finishing queued uploads before the next recording.")
+                    .font(.caption)
             }
             if case let .failed(message) = controller.state,
                message != "Microphone permission is required." {
@@ -225,10 +253,22 @@ struct RecordingSetupView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var audioSummary: String {
+        switch (settings.capturesSystemAudio, settings.capturesMicrophone) {
+        case (true, true): "Audio: system sound and microphone (separate tracks)"
+        case (true, false): "Audio: system sound only"
+        case (false, true): "Audio: microphone only"
+        case (false, false): "No audio will be recorded."
+        }
+    }
+
     private var canStart: Bool {
-        guard permissions.canRecordScreen else {
+        guard !controller.state.isActive,
+              permissions.hasRequiredPermissions(capturesMicrophone: settings.capturesMicrophone),
+              !settings.showsWebcam || permissions.cameraStatus == .authorized else {
             return false
         }
+        if case .uploading = controller.state { return false }
         switch mode {
         case .display, .area:
             return selectedDisplayID != nil

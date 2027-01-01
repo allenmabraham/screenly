@@ -6,7 +6,9 @@ final class AppModel: ObservableObject {
     var settings: RecorderSettings
     let permissions: PermissionManager
     let recorder: RecordingController
-    @Published private(set) var isAuthenticating = false
+    @Published private(set) var isAuthenticating = false {
+        didSet { recorder.isChangingAccount = isAuthenticating }
+    }
     @Published private(set) var authenticationError: String?
 
     private let hotkey = GlobalHotkey()
@@ -30,6 +32,12 @@ final class AppModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        permissions.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        recorder.$elapsedSeconds
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         settings.$hotkey
             .dropFirst()
             .sink { [weak self] choice in
@@ -38,6 +46,7 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         recorder.$state
             .sink { [weak self] state in
+                self?.objectWillChange.send()
                 self?.synchronizeOverlays(with: state)
             }
             .store(in: &cancellables)
@@ -55,9 +64,10 @@ final class AppModel: ObservableObject {
     }
 
     func requestRecording() {
-        guard !recorder.state.isActive else {
+        guard !isAuthenticating, !recorder.state.isActive else {
             return
         }
+        if case .uploading = recorder.state { return }
         guard settings.isServerConfigured else {
             authenticationError = "Sign in before starting a recording."
             OnboardingWindowController.shared.show(appModel: self)
@@ -79,7 +89,7 @@ final class AppModel: ObservableObject {
     }
 
     func login(username: String, password: String) async {
-        guard !isAuthenticating else { return }
+        guard !isAuthenticating, canChangeAuthentication else { return }
         let username = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !username.isEmpty, !password.isEmpty else {
             authenticationError = AuthError.missingCredentials.localizedDescription
@@ -99,11 +109,13 @@ final class AppModel: ObservableObject {
             guard response.workspaces.contains(where: {
                 $0.id == response.activeWorkspace.id
             }),
+            !response.user.id.isEmpty,
             !response.sessionToken.isEmpty,
             !response.recorderToken.token.isEmpty else {
                 throw AuthError.invalidResponse
             }
             try settings.applyLogin(response)
+            resumeForCurrentAccount()
         } catch {
             authenticationError = userFacingMessage(for: error)
         }
@@ -124,6 +136,10 @@ final class AppModel: ObservableObject {
             let response = try await authService().validateSession(
                 settings.sessionToken
             )
+            guard !response.user.id.isEmpty,
+                  settings.userID == nil || settings.userID == response.user.id else {
+                throw AuthError.unauthorized("Your saved account changed. Sign in again.")
+            }
             guard let fallbackWorkspace = response.workspaces.first else {
                 throw AuthError.noWorkspace
             }
@@ -159,6 +175,7 @@ final class AppModel: ObservableObject {
                 to: workspaceID,
                 managesOperationState: true
             )
+            resumeForCurrentAccount()
         } catch {
             authenticationError = userFacingMessage(for: error)
         }
@@ -193,6 +210,7 @@ final class AppModel: ObservableObject {
     }
 
     func useManualConfiguration(serverURL: String, apiToken: String) {
+        guard !isAuthenticating else { return }
         let serverURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isAllowedServerURL(serverURL), !apiToken.isEmpty else {
@@ -212,8 +230,16 @@ final class AppModel: ObservableObject {
                 apiToken: apiToken
             )
             authenticationError = nil
+            resumeForCurrentAccount()
         } catch {
             authenticationError = userFacingMessage(for: error)
+        }
+    }
+
+    private func resumeForCurrentAccount() {
+        recorder.reset()
+        if settings.hasCompletedOnboarding {
+            recorder.resumePendingUploads()
         }
     }
 
@@ -276,6 +302,7 @@ final class AppModel: ObservableObject {
     }
 
     private func clearLocalAuthentication() {
+        recorder.reset()
         do {
             try settings.clearAuthentication()
         } catch {

@@ -10,6 +10,7 @@ final class PermissionManager: ObservableObject {
     @Published private(set) var cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @Published private(set) var microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     private var cancellables = Set<AnyCancellable>()
+    private var screenRefresh: Task<Void, Never>?
 
     init() {
         NotificationCenter.default.publisher(
@@ -17,20 +18,21 @@ final class PermissionManager: ObservableObject {
         )
         .sink { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refreshScreenAccess()
+                self?.refresh()
             }
         }
         .store(in: &cancellables)
     }
 
-    var hasRequiredPermissions: Bool {
-        canRecordScreen && microphoneStatus == .authorized
+    func hasRequiredPermissions(capturesMicrophone: Bool) -> Bool {
+        canRecordScreen && (!capturesMicrophone || microphoneStatus == .authorized)
     }
 
     func refresh() {
         cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
         microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        Task { [weak self] in
+        screenRefresh?.cancel()
+        screenRefresh = Task { [weak self] in
             await self?.refreshScreenAccess()
         }
     }
@@ -38,7 +40,7 @@ final class PermissionManager: ObservableObject {
     func requestScreen() {
         // The system prompt is asynchronous. Its immediate return value is not
         // a final authorization result, so refresh when Screenly is activated.
-        _ = CGRequestScreenCaptureAccess()
+        if CGRequestScreenCaptureAccess() { refresh() }
     }
 
     private func refreshScreenAccess() async {
@@ -47,9 +49,9 @@ final class PermissionManager: ObservableObject {
                 true,
                 onScreenWindowsOnly: true
             )
-            canRecordScreen = true
+            if !Task.isCancelled { canRecordScreen = true }
         } catch {
-            canRecordScreen = false
+            if !Task.isCancelled { canRecordScreen = false }
         }
     }
 
