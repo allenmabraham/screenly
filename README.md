@@ -2,8 +2,38 @@
 
 Screenly is an internal, low-friction screen recorder and sharing service. The
 native macOS recorder and the Windows and Linux desktop recorder create a share
-link before their upload starts so the link can be pasted into Slack
-immediately while the viewer displays a live processing state.
+team-only link before their upload starts. Paste it in chat immediately;
+the viewer requires sign-in and membership in the recording's workspace.
+
+## Release and privacy checklist
+
+- The creator and workspace owners/admins can create or revoke an **additional
+  public link** from the recording menu, retry a failed processing job or
+  permanently delete a recording. Anyone with that public link can view or embed
+  it; a team link never becomes public. Never paste public URLs into logs.
+  Public links stay active until revoked or deleted. Revocation blocks new HTTP
+  reads, not bytes already delivered, active streams or copies saved elsewhere.
+- Before upgrading, back up Postgres, pause ingestion and drain old workers.
+  Migration `0007` preserves previously shared URLs as public, creates separate
+  team URLs, and replaces historic labels matching recorder-token names with
+  “Screenly user”. No ownership is guessed: unattributed recordings require an
+  owner/admin. `0008` attaches new device tokens to their session. Inventory and
+  revoke legacy credentials explicitly: they cannot reliably be distinguished
+  from manual tokens. Do not roll back to a viewer that treats team slugs as
+  public. Use a maintenance response or roll forward if validation fails.
+- Verify the bucket is private, set incomplete-upload expiration, confirm
+  retention/backup policies, and let previously issued signed media URLs expire
+  (up to one hour). Existing cached media or Slack cards may persist. Deploy
+  matching worker and web revisions together; keep ingestion paused until the
+  old web revision is out of traffic. Use a test workspace to confirm private
+  links, public opt-in, revocation, recovery, permissions and playback ranges.
+- Require approval before merging or triggering production workflows. Configure
+  `SCREENLY_SERVER_URL` as the same HTTPS origin as `APP_URL` for signed builds.
+  Existing installations keep their saved server; check it during upgrades.
+  Use a new version, verify signatures and compare the actual downloaded hash
+  against the packaging job. Test clean installs on every supported platform.
+  Validate long captures, audio sync, device release on errors, offline restart
+  and large-file capacity before expansion.
 
 The repository contains the complete application foundation: the web product,
 desktop recorders, resumable upload path, and ffmpeg processing job. Open
@@ -32,11 +62,13 @@ Production is designed around:
 - **Windows and Linux distribution:** NSIS installer, AppImage, and `.deb`
   published to the same release bucket and offered on the same page
 
-No recording bytes pass through the Next.js service. The API creates a video
+Upload bytes do not pass through Next.js. The API creates a video
 record and share slug, then issues short-lived presigned multipart URLs so the
 recorders upload directly to Cloud Storage. The storage integration uses Cloud
 Storage's S3-compatible XML API and HMAC credentials, preserving the recorder's
-resumable multipart protocol.
+resumable multipart protocol. Playback, previews and thumbnails stream through
+the web service, which authorizes each request including byte ranges. Budget for
+web egress, timeouts and concurrency; do not cache media at a shared proxy.
 
 The macOS recorder writes microphone and system audio as separate source
 tracks; the Windows and Linux recorder mixes them into one Opus track while
@@ -80,8 +112,8 @@ Its S3 endpoint is `http://localhost:9000` and its console is available at
 
 ## Upload API
 
-Recorder endpoints require a per-recorder token created from
-`/library/tokens`:
+Recorder endpoints require a per-recorder token issued during sign-in or
+created by an owner/admin at `/library/tokens`:
 
 ```http
 Authorization: Bearer <RECORDER_TOKEN>
@@ -91,14 +123,20 @@ The Mac, Windows, and Linux recorders all use this flow. The resumable flow
 is:
 
 1. `POST /api/uploads` with the file name, MIME type, and byte size.
-2. Copy the returned `shareUrl` to the clipboard immediately.
+2. Copy the returned team `shareUrl` to the clipboard immediately.
 3. `POST /api/uploads/:videoId/parts` with up to 100 part numbers.
 4. Upload each part directly to its presigned URL and retain its `ETag`.
 5. `POST /api/uploads/:videoId/complete` with all part numbers and ETags.
-6. Poll `GET /api/videos/:slug` until its status is `ready` or `failed`.
+6. The signed-in viewer polls `GET /api/videos/:slug` until `ready` or `failed`.
 
 An active multipart upload can be discarded with
-`DELETE /api/uploads/:videoId`. The public viewer is `/v/:slug`.
+`DELETE /api/uploads/:videoId`. The viewer is `/v/:slug`. Both recorders
+persist a pending queue entry before contacting the API and scope it to the
+original account, workspace and server. A new session for the same user can
+resume it; a manual configuration needs the original token. Legacy checkpoints
+without ownership stay local for manual recovery, never automatic adoption.
+Recover the files under Screenly's application data `Recordings` directory.
+After completion the server retains the original for processing retries.
 
 Only SHA-256 token hashes are stored in PostgreSQL. Tokens can be independently
 revoked without affecting uploaded recordings. `UPLOAD_API_TOKEN` remains as
@@ -110,7 +148,7 @@ devices.
 After upload, the processor reports its current phase, percentage, heartbeat,
 and estimated time remaining to the video record. Transfer estimates use
 observed byte throughput, while ffmpeg estimates use the recording timestamp
-and live encoding speed. The public viewer polls these measurements and updates
+and live encoding speed. The viewer polls these measurements and updates
 automatically.
 
 In production, an always-on Cloud Run worker pool polls for completed uploads
@@ -174,9 +212,9 @@ Conventions worth knowing before changing the UI:
   Playback progress is painted from a `requestAnimationFrame` loop that writes a
   composited transform straight to the DOM, so playing a video causes no React
   re-render per frame, and the loop stops while the tab is hidden.
-- **Images.** Thumbnails are plain `<img>` elements with intrinsic dimensions:
-  the URLs are presigned and rotate hourly, so `next/image` would re-optimise
-  them constantly for no benefit. The first row loads eagerly for the largest
+- **Images.** Thumbnails are plain `<img>` elements with intrinsic dimensions
+  so the browser includes session credentials without shared image caching.
+  The first row loads eagerly for the largest
   contentful paint; the rest are lazy. Hover previews reuse the animated
   `preview.webp` the processor already generates, fetched on demand from
   `/api/library/videos/:videoId/preview` and skipped for reduced-motion,
@@ -196,7 +234,7 @@ every route is operable with the keyboard alone.
 Slack only renders inline video from custom providers through an installed
 Slack app; Open Graph video tags alone produce a static preview. Screenly's
 Slack app listens for `link_shared` events and responds with a Block Kit video
-unfurl. Links pasted while a recording is uploading or processing first show a
+unfurl for public links only. Public links pasted during upload or processing first show a
 status card, then update in place when the worker marks the video ready.
 
 This internal deployment uses one environment-configured Slack installation:
@@ -234,9 +272,11 @@ workspace:
 ```bash
 export OWNER_USERNAME=admin
 export OWNER_EMAIL=admin@example.com
-export OWNER_PASSWORD='at-least-12-characters'
+read -r -s -p "Owner password (12+ characters): " OWNER_PASSWORD
+export OWNER_PASSWORD
 export WORKSPACE_NAME='Screenly'
 pnpm user:bootstrap
+unset OWNER_PASSWORD
 ```
 
 The bootstrap command is idempotent and never prints the password. Configure
@@ -254,14 +294,15 @@ with `DELETE`. `POST /api/auth/device/workspace` accepts `workspaceId` and
 workspace-scoped `recorderToken`.
 
 Every member signs in at `/login` (the home, download, and viewer pages all
-link to it) to browse the workspace library, rename or delete recordings, and
+link to it) to browse the workspace library, rename recordings, and
 see who watched each one. Videos uploaded through a signed-in recorder are
 attributed to that user, which powers the library's "My recordings" filter.
 
 ## Watch analytics
 
-Each `/v/:slug` playback increments the video's total view count. When the
-viewer also has a Screenly session cookie, the view is recorded in the
+The first actual playback per tab session on `/v/:slug` counts a view, not a
+page open. Embeds do not count. When the viewer is signed into the recording's
+workspace, the view is recorded in the
 `video_views` table (one row per user per video with a watch count and
 last-viewed timestamp). Members can open the view counter on any library card
 to see named viewers; signed-out plays are shown as anonymous views, and no
@@ -362,9 +403,9 @@ which the repository can provide:
   created with a copyable link and recorded as undelivered.
 - A private bucket with uniform access, the HMAC key described below, and the
   incomplete-multipart lifecycle rule described above.
-- Apple Developer ID and notarization credentials for the macOS release
-  workflow, and optionally a Windows code-signing certificate; without them
-  the workflows build unsigned verification artifacts and skip publishing.
+- Apple Developer ID and notarization credentials for macOS, a Windows
+  code-signing certificate and release storage configuration. Missing release
+  prerequisites fail publication. Use internal tags for verification only.
 
 ## Google Cloud
 
@@ -423,9 +464,9 @@ gcloud run worker-pools deploy screenly-processor-pool \
   --service-account screenly-processor@PROJECT_ID.iam.gserviceaccount.com \
   --set-cloudsql-instances PROJECT_ID:us-central1:screenly \
   --instances 1 \
-  --cpu 1 \
-  --memory 512Mi \
-  --set-env-vars APP_URL=https://screenly.example.com,CLOUD_SQL_INSTANCE=PROJECT_ID:us-central1:screenly,STORAGE_BACKEND=gcs,STORAGE_BUCKET=BUCKET_NAME,HLS_THRESHOLD_SECONDS=1200,WORKER_POLL_INTERVAL_MS=1000,PROCESSING_MAX_ATTEMPTS=4 \
+  --cpu 2 \
+  --memory 6Gi \
+  --set-env-vars APP_URL=https://screenly.example.com,CLOUD_SQL_INSTANCE=PROJECT_ID:us-central1:screenly,STORAGE_BACKEND=gcs,STORAGE_BUCKET=BUCKET_NAME,MAX_RECORDING_BYTES=1073741824,HLS_THRESHOLD_SECONDS=0,WORKER_POLL_INTERVAL_MS=1000,PROCESSING_MAX_ATTEMPTS=4 \
   --set-secrets DATABASE_URL=database-url:latest,STORAGE_ACCESS_KEY_ID=storage-access-key-id:latest,STORAGE_SECRET_ACCESS_KEY=storage-secret-access-key:latest,SLACK_BOT_TOKEN=slack-bot-token:latest
 ```
 
@@ -438,24 +479,18 @@ Size the processor's memory against the largest recording it must handle. The
 worker stages the source download, the transcoded MP4, the preview assets and
 any HLS segments under `PROCESSING_TEMP_DIR` (`/tmp/screenly` by default), and
 on Cloud Run `/tmp` is an in-memory filesystem that counts toward the
-instance's memory limit. A 512 MiB instance therefore cannot process a
-recording much larger than ~150 MB. Either raise `--memory` to roughly three
-times the largest expected source file, or mount a volume with
-`--add-volume` / `--add-volume-mount` and point `PROCESSING_TEMP_DIR` at it so
-scratch files leave the memory budget. Before downloading, the worker compares
-the recording's size against the free space in `PROCESSING_TEMP_DIR` and fails
-the attempt with an `Insufficient scratch space` error that names both
-numbers, so an undersized processor shows up as a clear `processing_error`
-rather than a series of out-of-memory restarts. Recordings that pass the check
-but still need more room for transcoding or HLS packaging can still exhaust
-the limit, which is why the memory should be sized generously. Google Cloud's current pricing example for one
-1-vCPU/512-MiB worker-pool instance in a standard region is about $11.61 per
-month after its listed free tier; actual region, account-wide free-tier usage,
-and resource limits change that amount. Every additional instance adds
-parallel processing capacity and continuous cost.
+instance's memory limit. Set `MAX_RECORDING_BYTES` identically on web and
+worker (default 1 GiB). Allow room for the source plus up to twice that
+limit for playback, previews, FFmpeg memory and margin, or mount disk-backed
+scratch. The example above is a starting point, not a capacity guarantee.
+HLS is off by default (`HLS_THRESHOLD_SECONDS=0`); a positive threshold adds
+segments that require another copy's worth of space. The built-in viewer uses
+MP4. `FFMPEG_THREADS` defaults to 2, `FFMPEG_TIMEOUT_SECONDS` to 1800 per
+long operation. Compatible H.264 is copied when mixing audio. Check queue age,
+retries, disk and memory under load before selecting worker size and count.
 
-Deploy the web image as an unauthenticated service so possession of a share
-link is sufficient to watch a recording:
+Allow the web service to receive unauthenticated requests for login and public
+links. Recording authorization is enforced by the application:
 
 ```bash
 gcloud run deploy screenly-web \
@@ -479,9 +514,11 @@ gcloud run jobs deploy screenly-processor \
   --service-account screenly-processor@PROJECT_ID.iam.gserviceaccount.com \
   --set-cloudsql-instances PROJECT_ID:us-central1:screenly \
   --tasks 1 \
+  --cpu 2 \
+  --memory 6Gi \
   --max-retries 4 \
   --task-timeout 3600s \
-  --set-env-vars APP_URL=https://screenly.example.com,CLOUD_SQL_INSTANCE=PROJECT_ID:us-central1:screenly,STORAGE_BACKEND=gcs,STORAGE_BUCKET=BUCKET_NAME,HLS_THRESHOLD_SECONDS=1200 \
+  --set-env-vars APP_URL=https://screenly.example.com,CLOUD_SQL_INSTANCE=PROJECT_ID:us-central1:screenly,STORAGE_BACKEND=gcs,STORAGE_BUCKET=BUCKET_NAME,HLS_THRESHOLD_SECONDS=0 \
   --set-secrets DATABASE_URL=database-url:latest,STORAGE_ACCESS_KEY_ID=storage-access-key-id:latest,STORAGE_SECRET_ACCESS_KEY=storage-secret-access-key:latest,SLACK_BOT_TOKEN=slack-bot-token:latest
 
 gcloud run jobs add-iam-policy-binding screenly-processor \
@@ -506,11 +543,13 @@ routing traffic to a schema-dependent revision:
 cloud-sql-proxy PROJECT_ID:us-central1:screenly --port 5432
 export DATABASE_URL='postgresql://screenly:PASSWORD@127.0.0.1:5432/screenly'
 pnpm db:migrate
+read -r -s -p "Owner password (12+ characters): " OWNER_PASSWORD
+export OWNER_PASSWORD
 OWNER_USERNAME=admin \
 OWNER_EMAIL=admin@example.com \
-OWNER_PASSWORD='at-least-12-characters' \
 WORKSPACE_NAME=Screenly \
 pnpm user:bootstrap
+unset OWNER_PASSWORD
 ```
 
 Two health endpoints are available. `/api/health` is a liveness probe that
@@ -653,9 +692,10 @@ name. To intentionally use the scale-to-zero fallback, set
 `PROCESSOR_RUNTIME=job`; `CLOUD_RUN_JOB` can override its default name,
 `screenly-processor`.
 
-The migration job skips itself without the `DATABASE_URL` secret and the
-worker job skips itself until `GCP_PROJECT_ID` is configured, so the
-workflow stays green on forks. The web app can also still be deployed as a
+Deployment requires `DATABASE_URL` when worker or web deployment is configured.
+The optional web hook runs only after migrations and any configured worker
+update succeed. It confirms acceptance, not a successful rollout. Disable
+independent production deploys before relying on this ordering. The web app can also be deployed as a
 Cloud Run service from the Docker image (see the previous section) if
 Vercel is not used; the image continues to build with standalone output.
 
@@ -724,9 +764,8 @@ workflow imports the Developer ID certificate, notarizes the version in
 `apps/mac/project.yml`, and publishes versioned and `Screenly-latest.dmg`
 objects to S3-compatible storage. The latest object includes version and
 checksum metadata so the web download updates without a separate Vercel
-environment change. When release credentials are incomplete, the workflow
-falls back to an unsigned verification artifact and skips publishing instead
-of failing the deployment. Configure these secrets to enable publishing:
+environment change. Incomplete signing, notarization or storage configuration
+blocks production publication. Configure these secrets to enable publishing:
 
 - `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`
 - `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`
@@ -736,9 +775,9 @@ Configure repository variables `MAC_RELEASE_STORAGE_URI`,
 `MAC_RELEASE_STORAGE_REGION`, and optional `MAC_RELEASE_STORAGE_ENDPOINT`.
 For Cloud Storage use an `s3://BUCKET/releases` URI, region `auto`, and endpoint
 `https://storage.googleapis.com`. Published releases download through
-`/api/releases/macos/download` without web configuration; `MAC_APP_DOWNLOAD_URL`
-overrides that link, and `MAC_APP_VERSION` and `MAC_APP_SHA256` remain fallbacks
-for release objects published before metadata support. `/download` and
+`/api/releases/macos/download` without web configuration. For external fallback
+downloads provide all of `MAC_APP_DOWNLOAD_URL` (HTTPS), `MAC_APP_VERSION`
+and `MAC_APP_SHA256`. Valid bucket metadata takes precedence. `/download` and
 `/api/releases/macos/latest` expose the latest signed build.
 
 ## Windows and Linux build and distribution
@@ -749,6 +788,8 @@ default), full-screen, window, and area capture, microphone and system audio,
 a draggable webcam bubble, pause and resume, and the same device sign-in,
 workspace switching, and resumable multipart upload. The share link is copied
 to the clipboard and the viewer opens as soon as the upload is created.
+For lower CPU and smaller files, enable **Reduce CPU and file size** in
+Settings (15 fps, 1920 px longest side). Standard mode remains 30 fps.
 
 Run it against a local server:
 
@@ -810,8 +851,8 @@ The workflow reuses the macOS release storage secrets and variables unless
 `DESKTOP_RELEASE_STORAGE_URI`, `DESKTOP_RELEASE_STORAGE_REGION`, or
 `DESKTOP_RELEASE_STORAGE_ENDPOINT` override them. Set
 `WINDOWS_CERTIFICATE_P12_BASE64` and `WINDOWS_CERTIFICATE_PASSWORD` to sign the
-installer; unsigned installers still publish, and SmartScreen asks users to
-confirm them with **More info → Run anyway**.
+installer. Publication requires verified timestamped signatures on both the
+installer and payload. Do not bypass OS trust warnings.
 
 `/download` features the visitor's operating system and lists every published
 build with its checksum. `/api/releases/<platform>/latest` and
@@ -825,6 +866,9 @@ published; `WINDOWS_APP_*`, `LINUX_APPIMAGE_*`, and `LINUX_DEB_*` accept the sam
 ```bash
 pnpm audit --prod --audit-level high
 pnpm test
+pnpm test:postgres  # Linux with pg_virtualenv and PostgreSQL installed
+python3 .github/test_release.py  # PyYAML required
+node --test .github/release-objects.test.mjs
 pnpm lint
 pnpm typecheck
 pnpm build
