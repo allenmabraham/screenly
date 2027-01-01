@@ -36,10 +36,15 @@ class ReleaseTests(unittest.TestCase):
     def check(self, command, *, success=True, cwd=None, **env):
         self.output.write_text("")
         self.summary.write_text("")
+        # Windows needs SystemRoot to launch Node. Keep the rest of the host
+        # environment (including any real signing or deployment secrets) out.
+        child_env = {"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(self.output),
+                     "GITHUB_STEP_SUMMARY": str(self.summary), **env}
+        if os.name == "nt":
+            child_env["SystemRoot"] = os.environ["SystemRoot"]
         result = subprocess.run(
             command, cwd=cwd or self.tmp, capture_output=True, text=True,
-            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(self.output),
-                 "GITHUB_STEP_SUMMARY": str(self.summary), **env},
+            env=child_env,
         )
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines())

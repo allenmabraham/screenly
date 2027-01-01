@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { constants } from "node:fs";
 import { mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,7 +32,10 @@ test("storage confines files to the configured worker scratch directory", async 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const link = path.join(dir, "playback.mp4");
   await symlink(outside, link);
-  await assert.rejects(storage.uploadFile(link, "key"), { code: "ELOOP" });
+  // Windows has no O_NOFOLLOW and reports the missing target instead.
+  await assert.rejects(storage.uploadFile(link, "key"), {
+    code: constants.O_NOFOLLOW ? "ELOOP" : "ENOENT",
+  });
 });
 
 test("download enforces expected bytes even without Content-Length", async (t) => {
