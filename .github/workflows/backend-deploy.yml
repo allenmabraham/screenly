@@ -2,11 +2,12 @@
 #
 # The web app deploys through Vercel's Git integration. This workflow handles
 # everything Vercel does not:
-#   1. verify   — tests, lint, typecheck, build
+#   1. verify   — production audit, tests, lint, typecheck, build
 #   2. migrate  — applies Drizzle migrations to the production database
 #   3. worker   — builds the ffmpeg worker image and updates its Cloud Run
 #                worker pool (preferred) or Job (scale-to-zero fallback)
-#   4. web      — optional Vercel hook, after migrations and any configured worker
+#   4. release  — require this check in Vercel for production Git deployments
+#   5. web      — optional Vercel hook, after the release gate
 #
 # Configuration:
 #   Repository secrets:
@@ -94,9 +95,7 @@ jobs:
           else
             echo "No GCP_PROJECT_ID: no worker update." >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [[ "$HAS_HOOK" != true ]]; then
-            echo "No web deploy hook. Independent Git deployments are not ordered by this workflow." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "Independent Git deployments require the Production release gate in Vercel Deployment Checks." >> "$GITHUB_STEP_SUMMARY"
           echo "deploy=true" >> "$GITHUB_OUTPUT"
           echo "web=$HAS_HOOK" >> "$GITHUB_OUTPUT"
 
@@ -119,6 +118,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level high
 
       - name: Run tests
         run: pnpm test
@@ -291,14 +293,38 @@ jobs:
             --region "$REGION" \
             --quiet
 
+  # Never turn a failed or skipped prerequisite into a green skipped check.
+  # Only unconfigured forks in verification-only mode have nothing to release.
+  release:
+    name: Production release gate
+    needs: [verify, migrate, worker]
+    if: >-
+      always() && !(github.event.repository.fork && needs.verify.result == 'success' && needs.verify.outputs.deploy != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require verified production prerequisites
+        env:
+          VERIFIED: ${{ needs.verify.result }}
+          DEPLOY: ${{ needs.verify.outputs.deploy }}
+          MIGRATED: ${{ needs.migrate.result }}
+          WORKER: ${{ needs.worker.result }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          if [[ "$VERIFIED" != success || "$DEPLOY" != true || "$MIGRATED" != success ||
+                ( "$WORKER" != success && ( -n "$PROJECT_ID" || "$WORKER" != skipped ) ) ]]; then
+            echo "::error::Production requires verification including audit, migrations and any configured worker update."
+            exit 1
+          fi
+          echo "### Production prerequisites passed for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   web:
     name: Request Vercel deployment
-    needs: [verify, migrate, worker]
-    # A missing worker is intentional only when no Google project is configured.
+    needs: [verify, release]
+    # A deliberately skipped worker must not prevent a successful gate from deploying.
     if: >-
-      !cancelled() && needs.verify.outputs.web == 'true' &&
-      needs.migrate.result == 'success' &&
-      (needs.worker.result == 'success' || (vars.GCP_PROJECT_ID == '' && needs.worker.result == 'skipped'))
+      !cancelled() && needs.release.result == 'success' && needs.verify.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

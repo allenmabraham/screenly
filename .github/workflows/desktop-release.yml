@@ -22,6 +22,7 @@ on:
       - ".github/release.mjs"
       - ".github/release-objects.mjs"
       - ".github/workflows/desktop-release.yml"
+      - ".github/workflows/recorder-gate.yml"
   workflow_dispatch:
     inputs:
       version:
@@ -31,11 +32,9 @@ on:
   push:
     branches:
       - main
+    # A workflow-only change must not republish an existing recorder version.
     paths:
       - "apps/desktop/**"
-      - ".github/release.mjs"
-      - ".github/release-objects.mjs"
-      - ".github/workflows/desktop-release.yml"
     tags:
       - "desktop-internal-v*"
 
@@ -82,9 +81,16 @@ jobs:
             exit 1
           fi
 
+  gate:
+    needs: settings
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/recorder-gate.yml
+
   package:
     name: Package (${{ matrix.name }})
-    needs: settings
+    needs: [settings, gate]
     outputs:
       windows_sha256: ${{ steps.checksums.outputs.windows_sha256 }}
       appimage_sha256: ${{ steps.checksums.outputs.appimage_sha256 }}

@@ -581,20 +581,24 @@ Every pull request runs the `CI` workflow (`.github/workflows/ci.yml`): a
 production dependency audit that fails on high or critical advisories,
 `pnpm test`, `lint`, `typecheck`, both builds, the desktop bundle, a Compose
 configuration check, and both container image builds with a boot smoke test
-of each image. Nothing is deployed from pull requests.
+of each image. Nothing is promoted to production from pull requests. In the
+GitHub `main` ruleset, require a pull request and the `Test, lint, typecheck,
+and build`, `Build web image` and `Build worker image` checks without bypass.
+Do not require a post-merge job on PRs.
 
 Production is split between two platforms:
 
 - **Web app → Vercel.** The `screenly` Vercel project builds `apps/web`
-  (Root Directory `apps/web`) from the Git integration, so every merge to
-  `main` deploys automatically and every pull request gets a preview URL.
+  (Root Directory `apps/web`) independently from Git. Previews can build on
+  pull requests. Production domain assignment must wait for the same commit's
+  `Production release gate` (see setup below).
 - **Everything else → GitHub Actions.** The `Deploy backend` workflow
   (`.github/workflows/backend-deploy.yml`) runs on every push to `main`:
-  it verifies the change (`pnpm test`, `lint`, `typecheck`, `build`),
-  applies Drizzle migrations to the production database, optionally triggers
-  the Vercel production deploy through a Deploy Hook (so schema changes land
-  before the new web build), and rebuilds/updates the `screenly-processor`
-  worker image and updates the warm `screenly-processor-pool`. Set the
+  it repeats `pnpm audit --prod --audit-level high`, verifies the change
+  (`pnpm test`, `lint`, `typecheck`, `build`), applies Drizzle migrations to
+  production, then updates the configured worker. The release gate requires
+  successful verification and migrations. A skipped worker is accepted only
+  when no `GCP_PROJECT_ID` is configured. Set the
   `PROCESSOR_RUNTIME` repository variable to `job` only when intentionally
   using the scale-to-zero Cloud Run Job fallback.
 
@@ -607,10 +611,19 @@ Production is split between two platforms:
    `PROCESSOR_MODE=worker-pool`, and optionally
    `UPLOAD_API_TOKEN`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`,
    `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, and the `MAC_APP_*` values.
-3. Optional ordering guarantee: create a Deploy Hook (Project Settings →
-   Git → Deploy Hooks), store it as the `VERCEL_DEPLOY_HOOK_URL` repository
-   secret, and turn off automatic production deploys for pushes; the backend
-   workflow then triggers the web deploy only after migrations succeed.
+3. **Before merging, protect production promotion.** In Vercel → Settings →
+   Build and Deployment → [Deployment Checks](https://vercel.com/docs/deployment-checks),
+   require the GitHub Actions check `Production release gate` from `Deploy
+   backend` for Production. Keep automatic domain assignment on only with
+   that check enforced. GitHub branch protection and workflow `needs` alone
+   cannot delay a Vercel Git deployment. Do not force-promote.
+4. If the check isn't available yet (including the first rollout), **disable
+   automatic production domain assignment before merging**. Keep the build
+   staged until the check passes for its exact Git SHA, then promote that
+   production deployment only. Never promote on a missing, skipped, failed or
+   cancelled gate. Confirm the live SHA and readiness after promotion. Keep
+   migrations backward-compatible with the previous revision while it serves
+   traffic; a failed rollout does not undo applied migrations.
 
 The worker-pool mode needs no Google dispatch credentials in the web
 application. Only the Cloud Run Job fallback needs `GCP_PROJECT_ID`,
@@ -692,10 +705,20 @@ name. To intentionally use the scale-to-zero fallback, set
 `PROCESSOR_RUNTIME=job`; `CLOUD_RUN_JOB` can override its default name,
 `screenly-processor`.
 
-Deployment requires `DATABASE_URL` when worker or web deployment is configured.
-The optional web hook runs only after migrations and any configured worker
-update succeed. It confirms acceptance, not a successful rollout. Disable
-independent production deploys before relying on this ordering. The web app can also be deployed as a
+Deployment requires `DATABASE_URL`; only unconfigured fork pushes verify
+without deploying. If automatic Git builds are disabled, an optional `main`
+Deploy Hook stored as `VERCEL_DEPLOY_HOOK_URL` runs after the release gate.
+It requests a branch build, not a pinned commit or a verified rollout. Keep
+the same SHA-specific promotion controls above even with a hook.
+
+Both recorder workflows also repeat the production audit before signing
+on `main` (including manual dispatch) and require a successful `Deploy backend`
+run with a passing `Production release gate` for that exact commit. If the
+gate is missing or timed out, verify the backend run before retrying. Only
+recorder source changes automatically publish; workflow-only edits don't
+republish existing versions. Internal tags and PRs remain verification-only.
+
+The web app can also be deployed as a
 Cloud Run service from the Docker image (see the previous section) if
 Vercel is not used; the image continues to build with standalone output.
 
@@ -867,7 +890,7 @@ published; `WINDOWS_APP_*`, `LINUX_APPIMAGE_*`, and `LINUX_DEB_*` accept the sam
 pnpm audit --prod --audit-level high
 pnpm test
 pnpm test:postgres  # Linux with pg_virtualenv and PostgreSQL installed
-python3 .github/test_release.py  # PyYAML required
+python3 .github/test_release.py  # PyYAML, jq and GNU sha256sum required
 node --test .github/release-objects.test.mjs
 pnpm lint
 pnpm typecheck

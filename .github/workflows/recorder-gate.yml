@@ -1,0 +1,62 @@
+name: Check recorder release
+
+on:
+  workflow_call:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      # Pull requests and internal tags only produce verification artifacts.
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          node-version: 22
+
+      # A manual release may be much later than the original main push.
+      - name: Audit production dependencies
+        if: github.ref == 'refs/heads/main'
+        run: |
+          corepack enable
+          pnpm audit --prod --audit-level high
+
+      - name: Require backend release gate for this commit
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          for attempt in {1..140}; do
+            run=$(gh api "$api/workflows/backend-deploy.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=1" |
+              jq -c '.workflow_runs[0]')
+            if [[ "$run" == null ]]; then
+              # The two push workflows may start in either order.
+              if (( attempt > 5 )); then
+                echo "::error::Missing Deploy backend run for this main commit."
+                exit 1
+              fi
+            elif [[ $(jq -r '.status' <<< "$run") == completed ]]; then
+              id=$(jq -er --arg sha "$GITHUB_SHA" '
+                select(.head_sha == $sha and .head_branch == "main" and .conclusion == "success") | .id
+              ' <<< "$run") || { echo "::error::Backend deployment did not succeed."; exit 1; }
+              # A green workflow alone is insufficient (e.g. a verification-only fork).
+              gh api "$api/runs/$id/jobs?filter=latest" | jq -e '
+                any(.jobs[]; .name == "Production release gate" and .conclusion == "success")
+              ' >/dev/null || { echo "::error::Production release gate did not pass."; exit 1; }
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::Timed out waiting for backend deployment."
+          exit 1

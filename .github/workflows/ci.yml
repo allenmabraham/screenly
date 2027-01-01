@@ -2,8 +2,8 @@
 #
 # `Deploy backend` only runs after a merge into main, so this workflow is the
 # gate that keeps broken or vulnerable changes out of main in the first place.
-# It runs the same checks as the deploy workflow plus a production dependency
-# audit and both container image builds (without pushing them).
+# It runs the same production audit as the deploy workflow plus integration
+# tests and both container image builds (without pushing them).
 
 name: CI
 
@@ -45,7 +45,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # Fails on high or critical advisories against packages that ship to
-      # production. Development-only tooling is reported but not blocking.
+      # production. Development-only tooling is outside this audit.
       - name: Audit production dependencies
         run: pnpm audit --prod --audit-level high
 

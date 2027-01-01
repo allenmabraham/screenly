@@ -7,6 +7,7 @@ on:
       - ".github/release.mjs"
       - ".github/release-objects.mjs"
       - ".github/workflows/macos-release.yml"
+      - ".github/workflows/recorder-gate.yml"
   workflow_dispatch:
     inputs:
       version:
@@ -16,11 +17,9 @@ on:
   push:
     branches:
       - main
+    # A workflow-only change must not republish an existing recorder version.
     paths:
       - "apps/mac/**"
-      - ".github/release.mjs"
-      - ".github/release-objects.mjs"
-      - ".github/workflows/macos-release.yml"
     tags:
       - "internal-v*"
 
@@ -32,7 +31,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  gate:
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/recorder-gate.yml
+
   build-notarize-publish:
+    needs: gate
     # macOS 26 runners ship the Xcode 26 SDK, which is required for the
     # recorder to adopt the native Liquid Glass appearance.
     runs-on: macos-26

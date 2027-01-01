@@ -1,6 +1,7 @@
-"""Offline gate tests: python3 .github/test_release.py (PyYAML, Node, Bash)."""
+"""Offline gate tests: python3 .github/test_release.py (PyYAML, Node, Bash, jq)."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -159,9 +160,74 @@ class ReleaseTests(unittest.TestCase):
         self.check(plan, CLOUD_SQL_INSTANCE="example", success=False, **config)
         self.check(plan, PROJECT_ID="example", HAS_AUTH="true", REGION="us-central1",
                    RUNTIME="unknown", success=False, **config)
+        self.assertEqual(backend["migrate"]["needs"], "verify")
         self.assertEqual(backend["worker"]["needs"], "migrate")
-        self.assertIn("needs.migrate.result == 'success'", backend["web"]["if"])
-        self.assertIn("needs.worker.result == 'success'", backend["web"]["if"])
+        self.assertEqual(backend["release"]["needs"], ["verify", "migrate", "worker"])
+        self.assertIn("always()", backend["release"]["if"])
+        self.assertIn("release", backend["web"]["needs"])
+        self.assertIn("needs.release.result == 'success'", backend["web"]["if"])
+
+    def test_audit_and_migration_errors_are_fatal(self):
+        backend = jobs("backend-deploy")
+        for job in (jobs("ci")["verify"], backend["verify"], jobs("recorder-gate")["check"]):
+            audit = next(s for s in job["steps"] if s.get("name") == "Audit production dependencies")
+            self.assertFalse(audit.get("continue-on-error"))
+            self.assertIn("pnpm audit --prod --audit-level high", audit["run"].splitlines())
+            self.check(["bash", "-ec", "corepack() { :; }; pnpm() { return 1; }\n" + audit["run"]],
+                       success=False)
+        migrate = step(backend["migrate"], "Run migrations")
+        self.check(["bash", "-ec", "pnpm() { return 1; }\n" + migrate],
+                   DATABASE_URL="fixture", success=False)
+        self.assertNotIn("succeeded", self.summary.read_text())
+
+    def test_production_gate_requires_explicit_success(self):
+        release = jobs("backend-deploy")["release"]
+        self.assertEqual(release["name"], "Production release gate")
+        gate = ["bash", "-ec", step(release, "Require verified production prerequisites")]
+        valid = dict(VERIFIED="success", DEPLOY="true", MIGRATED="success",
+                     PROJECT_ID="configured", WORKER="success")
+        self.check(gate, **valid)
+        self.check(gate, **{**valid, "PROJECT_ID": "", "WORKER": "skipped"})
+        self.check(gate, success=False, **{**valid, "DEPLOY": ""})
+        for key in ("VERIFIED", "MIGRATED", "WORKER"):
+            for status in ("failure", "cancelled", "skipped", ""):
+                self.check(gate, success=False, **{**valid, key: status})
+
+    def test_recorder_requires_matching_backend_run_and_gate(self):
+        desktop, mac = jobs("desktop-release"), jobs("macos-release")
+        for workflow in (desktop, mac):
+            self.assertEqual(workflow["gate"]["uses"], "./.github/workflows/recorder-gate.yml")
+        self.assertIn("gate", desktop["package"]["needs"])
+        self.assertIn("package", desktop["publish"]["needs"])
+        self.assertEqual(mac["build-notarize-publish"]["needs"], "gate")
+
+        # Exercise the workflow script with offline Actions responses only.
+        mock = """
+        sleep() { :; }
+        gh() {
+          case "$2" in
+            "repos/test/repo/actions/workflows/backend-deploy.yml/runs?branch=main&head_sha=abc&per_page=1")
+              echo "$RUNS" ;;
+            "repos/test/repo/actions/runs/42/jobs?filter=latest") echo "$JOBS" ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+        check = jobs("recorder-gate")["check"]
+        script = ["bash", "-ec", mock + step(check, "Require backend release gate for this commit")]
+        run = dict(id=42, head_sha="abc", head_branch="main", status="completed", conclusion="success")
+        config = dict(GITHUB_REPOSITORY="test/repo", GITHUB_SHA="abc",
+                      RUNS=json.dumps({"workflow_runs": [run]}),
+                      JOBS=json.dumps({"jobs": [{"name": "Production release gate", "conclusion": "success"}]}))
+        self.check(script, **config)
+        for change in ({"head_sha": "other"}, {"head_branch": "other"}, {"conclusion": "failure"},
+                       {"conclusion": "cancelled"}):
+            runs = json.dumps({"workflow_runs": [{**run, **change}]})
+            self.check(script, success=False, **{**config, "RUNS": runs})
+        self.check(script, success=False, **{**config, "RUNS": '{"workflow_runs":[]}'})
+        for status in ("failure", "skipped", "cancelled"):
+            result = json.dumps({"jobs": [{"name": "Production release gate", "conclusion": status}]})
+            self.check(script, success=False, **{**config, "JOBS": result})
 
 
 if __name__ == "__main__":
