@@ -1,11 +1,12 @@
-import { eq } from "drizzle-orm";
+import { and, eq, exists, or } from "drizzle-orm";
 
 import { getDb } from "@/db";
-import { videos, type Video } from "@/db/schema";
-import { getPlaybackUrl } from "@/lib/storage";
+import { videos, workspaceMembers, type Video } from "@/db/schema";
+import { validRecordingSlug } from "./access";
 
 export type PublicVideo = {
   slug: string;
+  isPublicLink: boolean;
   title: string;
   recorderName: string;
   status: "uploading" | "processing" | "ready" | "failed";
@@ -27,6 +28,7 @@ export type PublicProcessingState = {
 
 const demoVideo: PublicVideo = {
   slug: "demo1234",
+  isPublicLink: true,
   title: "Welcome to Screenly",
   recorderName: "Screenly team",
   status: "ready",
@@ -40,40 +42,53 @@ const demoVideo: PublicVideo = {
   processing: null,
 };
 
-export async function getPublicVideoBySlug(slug: string) {
+// An embed or an unfurl must only resolve a public link, even for a signed-in
+// browser. The team slug itself never becomes an anonymous capability.
+export function visibleRecording(slug: string, userId?: string) {
+  const publicLink = eq(videos.publicSlug, slug);
+  if (!userId) return publicLink;
+
+  const membership = getDb()
+    .select({ id: workspaceMembers.userId })
+    .from(workspaceMembers)
+    .where(
+      and(
+        eq(workspaceMembers.workspaceId, videos.workspaceId),
+        eq(workspaceMembers.userId, userId),
+      ),
+    );
+  return or(publicLink, and(eq(videos.slug, slug), exists(membership)));
+}
+
+export async function findRecording(slug: string, userId?: string) {
+  if (!validRecordingSlug(slug)) return null;
+  const [video] = await getDb()
+    .select()
+    .from(videos)
+    .where(visibleRecording(slug, userId))
+    .limit(1);
+  return video ?? null;
+}
+
+export async function getVideoBySlug(slug: string, userId?: string) {
   if (slug === demoVideo.slug) {
     return demoVideo;
   }
 
-  const [video] = await getDb()
-    .select()
-    .from(videos)
-    .where(eq(videos.slug, slug))
-    .limit(1);
-
-  return video ? toPublicVideo(video) : null;
+  const video = await findRecording(slug, userId);
+  return video ? toPublicVideo(video, slug) : null;
 }
 
-async function toPublicVideo(video: Video): Promise<PublicVideo> {
-  const playbackKey =
-    video.status === "ready"
-      ? (video.playbackObjectKey ?? video.sourceObjectKey)
-      : null;
-
-  const [playbackUrl, thumbnailUrl] = await Promise.all([
-    playbackKey ? getPlaybackUrl(playbackKey) : null,
-    video.thumbnailObjectKey
-      ? getPlaybackUrl(video.thumbnailObjectKey)
-      : null,
-  ]);
-
+function toPublicVideo(video: Video, slug: string): PublicVideo {
+  const base = `/api/videos/${encodeURIComponent(slug)}`;
   return {
-    slug: video.slug,
+    slug,
+    isPublicLink: video.publicSlug === slug,
     title: video.title,
     recorderName: video.recorderName,
     status: video.status,
-    playbackUrl,
-    thumbnailUrl,
+    playbackUrl: video.status === "ready" ? `${base}/playback` : null,
+    thumbnailUrl: video.thumbnailObjectKey ? `${base}/thumbnail` : null,
     durationSeconds: video.durationSeconds,
     viewCount: video.viewCount,
     createdAt: video.createdAt.toISOString(),
@@ -93,8 +108,7 @@ async function toPublicVideo(video: Video): Promise<PublicVideo> {
               video.processingEtaSeconds === null
                 ? null
                 : Math.max(0, video.processingEtaSeconds),
-            heartbeatAt:
-              video.processingHeartbeatAt?.toISOString() ?? null,
+            heartbeatAt: video.processingHeartbeatAt?.toISOString() ?? null,
           }
         : null,
   };

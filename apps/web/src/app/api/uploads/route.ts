@@ -9,17 +9,11 @@ import {
   authenticateUploadRequest,
   unauthorizedResponse,
 } from "@/lib/api";
-import { getPublicAppUrl } from "@/lib/env";
-import {
-  abortMultipartUpload,
-  createMultipartUpload,
-} from "@/lib/storage";
+import { getPublicAppUrl, getServerEnv } from "@/lib/env";
+import { calculatePartSize } from "@/lib/upload-parts";
+import { abortMultipartUpload, createMultipartUpload } from "@/lib/storage";
 
 export const runtime = "nodejs";
-
-const MEBIBYTE = 1024 * 1024;
-const MINIMUM_PART_SIZE = 10 * MEBIBYTE;
-const MAXIMUM_PARTS = 10_000;
 
 const initiateUploadSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
@@ -31,7 +25,11 @@ const initiateUploadSchema = z.object({
         value.startsWith("video/") || value === "application/octet-stream",
       "Only video uploads are supported.",
     ),
-  sizeBytes: z.number().int().positive().max(100 * 1024 * 1024 * 1024),
+  sizeBytes: z
+    .number()
+    .int()
+    .positive()
+    .max(100 * 1024 * 1024 * 1024),
   title: z.string().trim().min(1).max(240).optional(),
   recorderName: z.string().trim().min(1).max(120).optional(),
 });
@@ -47,6 +45,18 @@ export async function POST(request: Request) {
 
   try {
     const input = initiateUploadSchema.parse(await request.json());
+    const limit = getServerEnv().MAX_RECORDING_BYTES;
+    if (input.sizeBytes > limit) {
+      return Response.json(
+        {
+          error: {
+            code: "recording_too_large",
+            message: `This server accepts recordings up to ${Math.floor(limit / 1024 ** 2)} MiB. Your local file has not been uploaded.`,
+          },
+        },
+        { status: 413 },
+      );
+    }
     const videoId = randomUUID();
     const slug = randomBytes(9).toString("base64url");
     const title = input.title ?? titleFromFileName(input.fileName);
@@ -60,18 +70,21 @@ export async function POST(request: Request) {
       title,
     });
 
-    await getDb().insert(videos).values({
-      id: videoId,
-      workspaceId: authentication.workspaceId,
-      slug,
-      title,
-      recorderName: authentication.recorderName ?? input.recorderName,
-      ownerUserId: authentication.ownerUserId,
-      sourceObjectKey: objectKey,
-      contentType: input.contentType,
-      sizeBytes: input.sizeBytes,
-      multipartUploadId,
-    });
+    await getDb()
+      .insert(videos)
+      .values({
+        id: videoId,
+        workspaceId: authentication.workspaceId,
+        slug,
+        title,
+        // The credential label identifies the machine, never the public author.
+        recorderName: input.recorderName ?? "Screenly user",
+        ownerUserId: authentication.ownerUserId,
+        sourceObjectKey: objectKey,
+        contentType: input.contentType,
+        sizeBytes: input.sizeBytes,
+        multipartUploadId,
+      });
 
     const appUrl = getPublicAppUrl(request);
 
@@ -98,14 +111,6 @@ export async function POST(request: Request) {
 
     return apiErrorResponse(error);
   }
-}
-
-function calculatePartSize(sizeBytes: number) {
-  const requiredPartSize = Math.ceil(sizeBytes / MAXIMUM_PARTS);
-  return Math.max(
-    MINIMUM_PART_SIZE,
-    Math.ceil(requiredPartSize / MEBIBYTE) * MEBIBYTE,
-  );
 }
 
 function titleFromFileName(fileName: string) {

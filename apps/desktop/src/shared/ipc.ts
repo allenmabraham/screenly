@@ -108,6 +108,7 @@ export type RegionContext = {
 
 export type CaptureStartConfig = {
   sourceId: string;
+  efficientCapture?: boolean;
   requestedSize: Size;
   crop: { rect: Rect; displaySize: Size } | null;
   systemAudio: boolean;

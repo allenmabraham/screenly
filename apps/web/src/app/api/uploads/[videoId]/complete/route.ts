@@ -10,9 +10,11 @@ import {
 } from "@/lib/api";
 import {
   completeMultipartUpload,
-  objectExists,
+  deleteObjects,
+  objectSize,
 } from "@/lib/storage";
-import { dispatchProcessingJob } from "@/lib/processing";
+import { dispatchAndMarkProcessing } from "@/features/videos/processing-service";
+import { completePartList } from "@/lib/upload-parts";
 
 export const runtime = "nodejs";
 // Completing a large multipart upload plus dispatching the processing job can
@@ -59,7 +61,7 @@ export async function POST(
       )
       .limit(1);
 
-    if (!video) {
+    if (!video || video.ownerUserId !== authentication.ownerUserId) {
       return Response.json(
         {
           error: {
@@ -102,27 +104,58 @@ export async function POST(
       );
     }
 
-    const parts = [...input.parts]
-      .sort((left, right) => left.partNumber - right.partNumber)
-      .map((part) => ({
-        PartNumber: part.partNumber,
-        ETag: part.etag,
-      }));
+    const sorted = input.parts.sort(
+      (left, right) => left.partNumber - right.partNumber,
+    );
+    if (!completePartList(video.sizeBytes, sorted)) {
+      return Response.json(
+        {
+          error: {
+            code: "incomplete_upload",
+            message: "The recording is missing parts.",
+          },
+        },
+        { status: 400 },
+      );
+    }
+    const parts = sorted.map((part) => ({
+      PartNumber: part.partNumber,
+      ETag: part.etag,
+    }));
 
+    let completionError: unknown;
     try {
       await completeMultipartUpload({
         key: video.sourceObjectKey,
         uploadId: video.multipartUploadId,
         parts,
       });
-    } catch (completionError) {
-      if (!(await objectExists(video.sourceObjectKey))) {
-        throw completionError;
-      }
+    } catch (error) {
+      // Completion may have succeeded even if its response was lost.
+      completionError = error;
+    }
+    const size = await objectSize(video.sourceObjectKey);
+    if (size === null)
+      throw completionError ?? new Error("Completed upload unavailable");
+    if (size !== video.sizeBytes) {
+      await deleteObjects([video.sourceObjectKey]);
+      await getDb()
+        .delete(videos)
+        .where(and(eq(videos.id, video.id), eq(videos.status, "uploading")));
+      return Response.json(
+        {
+          error: {
+            code: "size_mismatch",
+            message:
+              "Uploaded size differs from the recording. Restart the upload.",
+          },
+        },
+        { status: 422 },
+      );
     }
 
     const now = new Date();
-    await getDb()
+    const [queued] = await getDb()
       .update(videos)
       .set({
         status: "processing",
@@ -139,10 +172,12 @@ export async function POST(
         and(
           eq(videos.id, video.id),
           eq(videos.workspaceId, authentication.workspaceId),
+          eq(videos.status, "uploading"),
         ),
-      );
+      )
+      .returning({ id: videos.id });
 
-    await dispatchAndMarkProcessing(video.id);
+    if (queued) await dispatchAndMarkProcessing(video.id);
 
     return Response.json(
       {
@@ -154,17 +189,5 @@ export async function POST(
     );
   } catch (error) {
     return apiErrorResponse(error);
-  }
-}
-
-async function dispatchAndMarkProcessing(videoID: string) {
-  if (await dispatchProcessingJob(videoID)) {
-    await getDb()
-      .update(videos)
-      .set({
-        processingDispatchedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(videos.id, videoID));
   }
 }

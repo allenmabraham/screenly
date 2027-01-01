@@ -10,6 +10,8 @@ import { ButtonLink } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { FilmIcon, SearchIcon, UsersIcon } from "@/components/ui/icons";
 import { canManageWorkspace, listUserWorkspaces } from "@/features/auth/users";
+import { canManageRecording } from "@/features/videos/access";
+import type { WorkspaceRole } from "@/db/schema";
 import {
   isLibrarySort,
   listLibraryVideos,
@@ -27,6 +29,7 @@ export default async function LibraryPage({
     q?: string | string[];
     mine?: string | string[];
     sort?: string | string[];
+    page?: string;
   }>;
 }) {
   const authentication = await getCookieSessionAuth();
@@ -38,9 +41,11 @@ export default async function LibraryPage({
     q: rawQuery,
     mine: rawMine,
     sort: rawSort,
+    page: rawPage,
   } = await searchParams;
   const query = typeof rawQuery === "string" ? rawQuery.slice(0, 120) : "";
   const mineOnly = rawMine === "1";
+  const page = rawPage && /^[1-9]\d{0,5}$/.test(rawPage) ? Number(rawPage) : 1;
   const sort: LibrarySort = isLibrarySort(rawSort) ? rawSort : "newest";
   const workspaces = await listUserWorkspaces(authentication.user.id);
   const canManage = canManageWorkspace(authentication.workspace.role);
@@ -60,8 +65,9 @@ export default async function LibraryPage({
           <div>
             <h1 className="page-head__title">Team recordings</h1>
             <p className="page-head__description">
-              Everything shared in {authentication.workspace.name}. Links work
-              the moment a recording starts uploading.
+              Recordings in {authentication.workspace.name} start team-only.
+              Creators and admins can create or revoke public links from the
+              recording menu.
             </p>
           </div>
           {canManage ? (
@@ -83,10 +89,12 @@ export default async function LibraryPage({
         */}
         <Suspense
           fallback={<VideoGridSkeleton />}
-          key={`${query}|${mineOnly}|${sort}`}
+          key={`${query}|${mineOnly}|${sort}|${page}`}
         >
           <VideoGrid
             currentUserId={authentication.user.id}
+            role={authentication.workspace.role}
+            page={page}
             mineOnly={mineOnly}
             query={query}
             sort={sort}
@@ -101,23 +109,31 @@ export default async function LibraryPage({
 async function VideoGrid({
   workspaceId,
   currentUserId,
+  role,
+  page,
   query,
   mineOnly,
   sort,
 }: {
   workspaceId: string;
   currentUserId: string;
+  role: WorkspaceRole;
+  page: number;
   query: string;
   mineOnly: boolean;
   sort: LibrarySort;
 }) {
-  const videos = await listLibraryVideos(
+  const { items: videos, hasMore } = await listLibraryVideos(
     workspaceId,
     query,
     mineOnly ? currentUserId : undefined,
     sort,
+    page,
   );
 
+  const pageHref = (number: number) =>
+    libraryHref({ query, mine: mineOnly, sort, page: number });
+  if (!videos.length && page > 1) redirect(pageHref(1));
   if (videos.length === 0) {
     return (
       <EmptyState
@@ -157,6 +173,11 @@ async function VideoGrid({
         {videos.map((video, index) => (
           <VideoCard
             currentUserId={currentUserId}
+            canManage={canManageRecording(
+              role,
+              currentUserId,
+              video.ownerUserId,
+            )}
             key={video.id}
             // The first row is above the fold on every breakpoint, so it loads
             // eagerly; lazy-loading it delayed the largest contentful paint.
@@ -165,14 +186,11 @@ async function VideoGrid({
           />
         ))}
       </section>
-      {videos.length >= 50 ? (
-        <p className="library-note">
-          Showing the 50 most recent recordings.{" "}
-          <Link href={libraryHref({ query, mine: mineOnly, sort: "oldest" })}>
-            Sort by oldest
-          </Link>{" "}
-          to see the rest.
-        </p>
+      {page > 1 || hasMore ? (
+        <nav className="library-note" aria-label="Recording pages">
+          {page > 1 && <Link href={pageHref(page - 1)}>Previous</Link>} Page{" "}
+          {page} {hasMore && <Link href={pageHref(page + 1)}>Next</Link>}
+        </nav>
       ) : null}
     </>
   );

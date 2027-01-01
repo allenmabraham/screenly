@@ -14,7 +14,8 @@ const optionalString = z.preprocess(
  * Values copied verbatim from `.env.example`, `docker-compose.yml`, or local
  * tooling. They are fine for development but must never reach production.
  */
-const PLACEHOLDER_SECRET_PATTERN = /replace-with|change-me|local-development|local-session|local-upload/i;
+const PLACEHOLDER_SECRET_PATTERN =
+  /replace-with|change-me|local-development|local-session|local-upload/i;
 
 const booleanFlag = z
   .enum(["true", "false"])
@@ -35,6 +36,12 @@ const serverEnvSchema = z.object({
   GCP_PROJECT_ID: optionalString,
   GCP_REGION: optionalString,
   GCP_SERVICE_ACCOUNT_KEY: optionalSecret,
+  MAX_RECORDING_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(100 * 1024 ** 3)
+    .default(1024 ** 3),
   NODE_ENV: z
     .enum(["development", "production", "test"])
     .default("development"),
@@ -50,6 +57,7 @@ const serverEnvSchema = z.object({
   STORAGE_BACKEND: z.enum(["gcs", "s3"]).default("s3"),
   STORAGE_BUCKET: z.string().min(1),
   STORAGE_ENDPOINT: z.url().optional(),
+  STORAGE_UPLOAD_ENDPOINT: z.url().optional(),
   STORAGE_FORCE_PATH_STYLE: booleanFlag,
   STORAGE_PUBLIC_BASE_URL: z.url().optional(),
   STORAGE_REGION: z.string().min(1).default("auto"),
@@ -85,6 +93,14 @@ export function parseServerEnv(
   const problems: string[] = [];
 
   if (env.NODE_ENV === "production") {
+    if (env.STORAGE_PUBLIC_BASE_URL && !env.ALLOW_DEVELOPMENT_SECRETS) {
+      problems.push("Production recordings must use private storage.");
+    }
+    if (env.STORAGE_UPLOAD_ENDPOINT && !env.ALLOW_DEVELOPMENT_SECRETS) {
+      problems.push(
+        "STORAGE_UPLOAD_ENDPOINT is only supported for local development.",
+      );
+    }
     if (!env.APP_URL) {
       problems.push("APP_URL is required in production.");
     } else if (
@@ -109,6 +125,21 @@ export function parseServerEnv(
     }
   }
 
+  if (env.APP_URL) {
+    const url = new URL(env.APP_URL);
+    if (
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      url.pathname !== "/"
+    ) {
+      problems.push(
+        "APP_URL must be an origin without credentials, path, query or fragment.",
+      );
+    }
+  }
+
   if (env.PROCESSOR_MODE === "cloud-run-job") {
     for (const name of [
       "GCP_PROJECT_ID",
@@ -121,7 +152,10 @@ export function parseServerEnv(
     }
   }
 
-  if ((env.RESEND_API_KEY === undefined) !== (env.RESEND_FROM_EMAIL === undefined)) {
+  if (
+    (env.RESEND_API_KEY === undefined) !==
+    (env.RESEND_FROM_EMAIL === undefined)
+  ) {
     problems.push(
       "RESEND_API_KEY and RESEND_FROM_EMAIL must be configured together.",
     );

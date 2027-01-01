@@ -296,39 +296,45 @@ export async function acceptWorkspaceInvitation(input: {
     }
   }
 
-  const [accepted] = await getDb()
-    .update(workspaceInvitations)
-    .set({ acceptedAt: new Date() })
-    .where(
-      and(
-        eq(workspaceInvitations.id, invitation.id),
-        eq(
-          workspaceInvitations.tokenHash,
-          hashOpaqueToken(input.token),
+  // Don't let a pending invitation restore access between offboarding's
+  // invitation revocation and membership deletion.
+  await getDb().transaction(async (tx) => {
+    await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .for("no key update");
+    const [accepted] = await tx
+      .update(workspaceInvitations)
+      .set({ acceptedAt: new Date() })
+      .where(
+        and(
+          eq(workspaceInvitations.id, invitation.id),
+          eq(workspaceInvitations.tokenHash, hashOpaqueToken(input.token)),
+          isNull(workspaceInvitations.acceptedAt),
+          isNull(workspaceInvitations.revokedAt),
+          gt(workspaceInvitations.expiresAt, new Date()),
         ),
-        isNull(workspaceInvitations.acceptedAt),
-        isNull(workspaceInvitations.revokedAt),
-        gt(workspaceInvitations.expiresAt, new Date()),
-      ),
-    )
-    .returning({ id: workspaceInvitations.id });
+      )
+      .returning({ id: workspaceInvitations.id });
 
-  if (!accepted) {
-    throw new InvitationError(
-      "invitation_invalid",
-      "This invitation has already been used.",
-      410,
-    );
-  }
+    if (!accepted) {
+      throw new InvitationError(
+        "invitation_invalid",
+        "This invitation has already been used.",
+        410,
+      );
+    }
 
-  await getDb()
-    .insert(workspaceMembers)
-    .values({
-      workspaceId: invitation.workspaceId,
-      userId: user.id,
-      role: invitation.role,
-    })
-    .onConflictDoNothing();
+    await tx
+      .insert(workspaceMembers)
+      .values({
+        workspaceId: invitation.workspaceId,
+        userId: user.id,
+        role: invitation.role,
+      })
+      .onConflictDoNothing();
+  });
 
   return {
     user,

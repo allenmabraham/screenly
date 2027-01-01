@@ -2,10 +2,7 @@ import { z } from "zod";
 
 import { listVideoViewers } from "@/features/videos/library-service";
 import { apiErrorResponse } from "@/lib/api";
-import {
-  getRequestAuth,
-  workspaceUnauthorizedResponse,
-} from "@/lib/session";
+import { getRequestAuth, workspaceUnauthorizedResponse } from "@/lib/session";
 
 export const runtime = "nodejs";
 
@@ -23,10 +20,7 @@ export async function GET(
   try {
     const { videoId: rawVideoId } = await params;
     const videoId = videoIdSchema.parse(rawVideoId);
-    const result = await listVideoViewers(
-      authentication.workspace.id,
-      videoId,
-    );
+    const result = await listVideoViewers(authentication.workspace.id, videoId);
 
     if (!result) {
       return Response.json(
@@ -40,7 +34,7 @@ export async function GET(
       );
     }
 
-    return Response.json(result);
+    return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return apiErrorResponse(error);
   }

@@ -19,10 +19,12 @@ import {
 import { Menu } from "@/components/ui/menu";
 import { useToast } from "@/components/ui/toast";
 import { formatDuration, formatRelativeTime } from "@/lib/format";
+import { recordingPath } from "@/features/videos/access";
 
 export type LibraryVideo = {
   id: string;
   slug: string;
+  publicSlug: string | null;
   title: string;
   recorderName: string;
   ownerUserId: string | null;
@@ -58,10 +60,12 @@ function shouldLoadPreview() {
 export function VideoCard({
   video,
   currentUserId,
+  canManage,
   priority = false,
 }: {
   video: LibraryVideo;
   currentUserId?: string;
+  canManage: boolean;
   /** First row of the grid: load eagerly so it can be the LCP element. */
   priority?: boolean;
 }) {
@@ -138,15 +142,60 @@ export function VideoCard({
     startTransition(() => router.refresh());
   }
 
-  async function copyLink() {
+  async function copyLink(slug: string) {
     try {
       await navigator.clipboard.writeText(
-        new URL(`/v/${video.slug}`, window.location.origin).toString(),
+        new URL(recordingPath(slug), window.location.origin).toString(),
       );
-      toast("Share link copied to your clipboard.", "success");
+      toast(
+        slug === video.slug ? "Team link copied." : "Public link copied.",
+        "success",
+      );
     } catch {
       toast("Copying is blocked by the browser.", "error");
     }
+  }
+
+  function manage(
+    action: "createPublicLink" | "revokePublicLink" | "retryProcessing",
+  ) {
+    if (
+      action === "createPublicLink" &&
+      !window.confirm(
+        "Anyone with the public link can watch and embed this recording until you revoke it. Create public link?",
+      )
+    )
+      return;
+    if (
+      action === "revokePublicLink" &&
+      !window.confirm(
+        "Stop public access? Shared links and embeds will stop working. Your team link stays active.",
+      )
+    )
+      return;
+    startTransition(async () => {
+      try {
+        const response = await fetch(`/api/library/videos/${video.id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
+        if (!response.ok) throw new Error("Action failed");
+        const messages = {
+          retryProcessing: "Recording queued for processing.",
+          createPublicLink:
+            "Public link enabled. Choose Copy public link to share.",
+          revokePublicLink: "Public link revoked.",
+        };
+        toast(messages[action], "success");
+      } catch {
+        toast(
+          "Could not update this recording. Refresh and try again.",
+          "error",
+        );
+      }
+      router.refresh();
+    });
   }
 
   if (isDeleted) {
@@ -154,7 +203,7 @@ export function VideoCard({
   }
 
   const isMine = Boolean(currentUserId) && video.ownerUserId === currentUserId;
-  const href = `/v/${video.slug}`;
+  const href = recordingPath(video.slug);
 
   return (
     <article className={`vcard${isPending ? " is-pending" : ""}`}>
@@ -168,8 +217,7 @@ export function VideoCard({
         onPointerLeave={() => setIsPreviewVisible(false)}
       >
         {video.thumbnailUrl ? (
-          // A signed, hourly-rotating URL: next/image would re-optimise it on
-          // every rotation for no benefit, so a lazy native <img> is correct.
+          // Fetch directly with the viewer's session, not via a shared image cache.
           // eslint-disable-next-line @next/next/no-img-element
           <img
             alt=""
@@ -265,6 +313,7 @@ export function VideoCard({
               <span className="vcard__author">
                 {isMine ? "You" : video.recorderName}
               </span>
+              <span>{video.publicSlug ? "Public link" : "Team only"}</span>
               <span aria-hidden="true">·</span>
               <time dateTime={video.createdAt}>
                 {formatRelativeTime(video.createdAt)}
@@ -303,15 +352,64 @@ export function VideoCard({
                   <button
                     className="menu__item"
                     onClick={() => {
-                      void copyLink();
+                      void copyLink(video.slug);
                       close();
                     }}
                     role="menuitem"
                     type="button"
                   >
                     <LinkIcon size={16} />
-                    Copy link
+                    Copy team link
                   </button>
+                  {video.publicSlug && (
+                    <button
+                      className="menu__item"
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        void copyLink(video.publicSlug!);
+                        close();
+                      }}
+                    >
+                      <LinkIcon size={16} />
+                      Copy public link
+                    </button>
+                  )}
+                  {canManage && (
+                    <button
+                      className="menu__item"
+                      role="menuitem"
+                      type="button"
+                      disabled={isPending}
+                      onClick={() => {
+                        close();
+                        manage(
+                          video.publicSlug
+                            ? "revokePublicLink"
+                            : "createPublicLink",
+                        );
+                      }}
+                    >
+                      <LinkIcon size={16} />
+                      {video.publicSlug
+                        ? "Revoke public link"
+                        : "Create public link"}
+                    </button>
+                  )}
+                  {canManage && video.status === "failed" && (
+                    <button
+                      className="menu__item"
+                      role="menuitem"
+                      type="button"
+                      disabled={isPending}
+                      onClick={() => {
+                        close();
+                        manage("retryProcessing");
+                      }}
+                    >
+                      Retry processing
+                    </button>
+                  )}
                   <button
                     className="menu__item"
                     onClick={() => {
@@ -324,19 +422,23 @@ export function VideoCard({
                     <PencilIcon size={16} />
                     Rename
                   </button>
-                  <div className="menu__separator" />
-                  <button
-                    className="menu__item menu__item--danger"
-                    onClick={() => {
-                      setIsConfirmingDelete(true);
-                      close();
-                    }}
-                    role="menuitem"
-                    type="button"
-                  >
-                    <TrashIcon size={16} />
-                    Delete
-                  </button>
+                  {canManage && (
+                    <>
+                      <div className="menu__separator" />
+                      <button
+                        className="menu__item menu__item--danger"
+                        onClick={() => {
+                          setIsConfirmingDelete(true);
+                          close();
+                        }}
+                        role="menuitem"
+                        type="button"
+                      >
+                        <TrashIcon size={16} />
+                        Delete
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </Menu>

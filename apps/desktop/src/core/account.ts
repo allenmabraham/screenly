@@ -39,6 +39,10 @@ export class AccountController {
     if (this.authenticating) {
       return;
     }
+    if (!this.dependencies.canChangeAuthentication()) {
+      this.setError("Finish the recording or upload before signing in.");
+      return;
+    }
     const trimmed = username.trim();
     if (!trimmed || !password) {
       this.setError(new AuthError("missingCredentials").message);
@@ -56,6 +60,7 @@ export class AccountController {
         !response.workspaces.some(
           (workspace) => workspace.id === response.activeWorkspace.id,
         ) ||
+        !response.user.id ||
         !response.sessionToken ||
         !response.recorderToken.token
       ) {
@@ -88,6 +93,11 @@ export class AccountController {
       const response = await this.authService().validateSession(
         settings.sessionToken,
       );
+      if (!response.user.id || (settings.userID && response.user.id !== settings.userID)) {
+        this.clearLocalAuthentication();
+        this.setError("The saved account changed. Sign in again.");
+        return;
+      }
       const fallback = response.workspaces[0];
       if (!fallback) {
         throw new AuthError("noWorkspace");

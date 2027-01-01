@@ -156,7 +156,9 @@ function StateContent({ snapshot }: { snapshot: AppSnapshot }) {
             <span className="muted tabular">{Math.round(state.progress * 100)}%</span>
           </div>
           <progress aria-label="Upload progress" className="progress" max={1} value={state.progress} />
-          <p className="muted small">The share link is already in your clipboard.</p>
+          <p className="muted small">
+            {state.linkCopied ? "The share link is in your clipboard." : "Preparing your share link…"}
+          </p>
         </div>
       );
 
@@ -182,17 +184,35 @@ function StateContent({ snapshot }: { snapshot: AppSnapshot }) {
       return (
         <div className="card stack stack--sm">
           <p className="row danger strong">
-            <Icon name="alert" /> Something went wrong
+            <Icon name="alert" /> {state.canRetry ? "Upload failed" : "Something went wrong"}
           </p>
           <p className="muted small">{state.message}</p>
-          <div className="row">
-            <Button onClick={() => void command({ type: "retryUpload" })} variant="primary">
-              Retry upload
-            </Button>
+          {state.canRetry ? (
+            <>
+              <p className="muted small">
+                {state.unqueued
+                  ? "Could not save the upload queue. Free disk space and retry before quitting."
+                  : "Your recording is saved on this device."}
+                {(state.failedCount ?? 0) > 1 ? ` ${state.failedCount} uploads need attention.` : ""}
+              </p>
+              <div className="row">
+                <Button onClick={() => void command({ type: "retryUpload" })} variant="primary">
+                  Retry upload
+                </Button>
+                <Button onClick={() => void command({ type: "discard" })} variant="danger">
+                  Discard
+                </Button>
+              </div>
+            </>
+          ) : (
             <Button onClick={() => void command({ type: "reset" })}>Dismiss</Button>
-          </div>
+          )}
         </div>
       );
+    default: {
+      const unexpected: never = state;
+      throw new Error(`Unknown recording state: ${unexpected}`);
+    }
   }
 }
 

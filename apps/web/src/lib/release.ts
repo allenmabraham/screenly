@@ -1,3 +1,5 @@
+import { getObjectMetadata } from "./storage";
+
 export const RELEASE_PLATFORMS = [
   "macos",
   "windows",
@@ -61,18 +63,22 @@ export function isReleasePlatform(value: string): value is ReleasePlatform {
   return (RELEASE_PLATFORMS as readonly string[]).includes(value);
 }
 
-export async function getRelease(platform: ReleasePlatform) {
+export async function getRelease(
+  platform: ReleasePlatform,
+  storageOnly = false,
+) {
   const artifact = RELEASE_ARTIFACTS[platform];
   let publishedMetadata: Record<string, string> = {};
   try {
-    const { getObjectMetadata } = await import("./storage");
     publishedMetadata = await getObjectMetadata(artifact.objectKey);
   } catch {
     // Keep the configured release available during transient storage failures.
   }
 
   const environment = (suffix: string) =>
-    process.env[`${artifact.environmentPrefix}_${suffix}`];
+    storageOnly
+      ? undefined
+      : process.env[`${artifact.environmentPrefix}_${suffix}`];
   return resolveRelease(platform, {
     downloadURL: environment("DOWNLOAD_URL"),
     configuredVersion: environment("VERSION"),
@@ -84,9 +90,14 @@ export async function getRelease(platform: ReleasePlatform) {
 
 export async function getReleases() {
   const releases = await Promise.all(
-    RELEASE_PLATFORMS.map(async (platform) => [platform, await getRelease(platform)] as const),
+    RELEASE_PLATFORMS.map(
+      async (platform) => [platform, await getRelease(platform)] as const,
+    ),
   );
-  return Object.fromEntries(releases) as Record<ReleasePlatform, Release | null>;
+  return Object.fromEntries(releases) as Record<
+    ReleasePlatform,
+    Release | null
+  >;
 }
 
 export function resolveRelease(
@@ -101,31 +112,41 @@ export function resolveRelease(
 ) {
   const artifact = RELEASE_ARTIFACTS[platform];
   const publishedVersion = validVersion(input.publishedMetadata?.version);
-  const version = publishedVersion ?? (input.configuredVersion?.trim() || null);
+  const version = publishedVersion ?? validVersion(input.configuredVersion);
   if (!version) {
     return null;
   }
 
   let downloadURL: string;
-  if (input.downloadURL) {
+  if (publishedVersion) {
+    // Never pair metadata from a newly published build with a stale override.
+    downloadURL = releaseDownloadPath(platform, input.appURL);
+  } else if (input.downloadURL) {
     try {
-      downloadURL = new URL(input.downloadURL).toString();
+      const url = new URL(input.downloadURL);
+      if (url.protocol !== "https:" || url.username || url.password) {
+        throw new Error("Invalid release URL");
+      }
+      downloadURL = url.toString();
     } catch {
       throw new Error(
-        `${artifact.environmentPrefix}_DOWNLOAD_URL must be a valid absolute URL.`,
+        `${artifact.environmentPrefix}_DOWNLOAD_URL must be a valid absolute URL using HTTPS without credentials.`,
       );
     }
-  } else if (publishedVersion) {
-    downloadURL = releaseDownloadPath(platform, input.appURL);
   } else {
     return null;
   }
+
+  const sha256 = publishedVersion
+    ? input.publishedMetadata?.sha256
+    : input.configuredSHA256;
+  if (!sha256 || !/^[0-9a-f]{64}$/i.test(sha256)) return null;
 
   return {
     platform,
     version,
     downloadURL,
-    sha256: input.publishedMetadata?.sha256 ?? input.configuredSHA256 ?? null,
+    sha256,
     minimumSystemVersion: artifact.minimumSystemVersion,
     format: artifact.format,
     architecture: artifact.architecture,
@@ -140,7 +161,10 @@ export function getReleaseFileName(platform: ReleasePlatform, version: string) {
   return RELEASE_ARTIFACTS[platform].fileName(version);
 }
 
-function releaseDownloadPath(platform: ReleasePlatform, appURL: string | undefined) {
+function releaseDownloadPath(
+  platform: ReleasePlatform,
+  appURL: string | undefined,
+) {
   const path = `/api/releases/${platform}/download`;
   if (!appURL) {
     return path;

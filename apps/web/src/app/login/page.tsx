@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 
 import { AuthShell } from "@/components/auth/auth-shell";
 import { LoginForm } from "@/components/auth/login-form";
+import { recordingPath, validRecordingSlug } from "@/features/videos/access";
 import { getCookieSessionAuth } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -11,19 +12,31 @@ export const metadata: Metadata = {
   title: "Sign in",
 };
 
-export default async function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ recording?: string | string[] }>;
+}) {
+  const { recording } = await searchParams;
+  const destination = validRecordingSlug(recording)
+    ? recordingPath(recording)
+    : "/library";
   if (await getCookieSessionAuth()) {
-    redirect("/library");
+    redirect(destination);
   }
 
   return (
     <AuthShell
-      description="Open your library to watch, rename and share recordings — and see who watched them."
+      description={
+        destination === "/library"
+          ? "Open your library to watch and share recordings."
+          : "Sign in to open a team recording. You’ll need access to its workspace."
+      }
       eyebrow="Team access"
       footer="No account yet? Ask a workspace admin to send you an invitation from the Members page."
       title="Sign in to Screenly"
     >
-      <LoginForm />
+      <LoginForm destination={destination} />
     </AuthShell>
   );
 }

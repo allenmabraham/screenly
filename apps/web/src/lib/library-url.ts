@@ -9,10 +9,12 @@ export function libraryHref({
   query,
   mine,
   sort,
+  page,
 }: {
   query?: string;
   mine?: boolean;
   sort?: LibrarySort;
+  page?: number;
 }) {
   const params = new URLSearchParams();
   if (query) {
@@ -24,6 +26,7 @@ export function libraryHref({
   if (sort && sort !== "newest") {
     params.set("sort", sort);
   }
+  if (page && page > 1) params.set("page", String(page));
   const search = params.toString();
   return search ? `/library?${search}` : "/library";
 }

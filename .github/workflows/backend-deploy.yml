@@ -6,6 +6,7 @@
 #   2. migrate  — applies Drizzle migrations to the production database
 #   3. worker   — builds the ffmpeg worker image and updates its Cloud Run
 #                worker pool (preferred) or Job (scale-to-zero fallback)
+#   4. web      — optional Vercel hook, after migrations and any configured worker
 #
 # Configuration:
 #   Repository secrets:
@@ -31,8 +32,8 @@
 #     GCP_WORKLOAD_IDENTITY_PROVIDER + GCP_DEPLOY_SERVICE_ACCOUNT variables
 #                                    for keyless Workload Identity Federation
 #
-# Jobs skip themselves cleanly while unconfigured, so the workflow stays
-# green on forks and fresh clones.
+# Unconfigured forks verify only. Partial deployment configuration fails
+# before any migration, image push or deploy hook.
 
 name: Deploy backend
 
@@ -54,8 +55,54 @@ jobs:
     name: Test, lint, and build
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      web: ${{ steps.plan.outputs.web }}
     steps:
+      - name: Validate deployment plan
+        id: plan
+        env:
+          FORK: ${{ github.event.repository.fork }}
+          HAS_DATABASE: ${{ secrets.DATABASE_URL != '' }}
+          HAS_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK_URL != '' }}
+          HAS_AUTH: ${{ secrets.GCP_DEPLOYER_KEY != '' || (vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_DEPLOY_SERVICE_ACCOUNT != '') }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          RUNTIME: ${{ vars.PROCESSOR_RUNTIME || 'worker-pool' }}
+          CLOUD_SQL_INSTANCE: ${{ vars.CLOUD_SQL_INSTANCE }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            echo "### Backend not deployed: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          [[ "$GITHUB_REF" == refs/heads/main ]] || fail "Deploy only from main."
+          if [[ "$HAS_DATABASE" != true ]]; then
+            if [[ "$FORK" == true && "$GITHUB_EVENT_NAME" == push && "$HAS_HOOK" == false &&
+                  -z "$PROJECT_ID" && -z "$CLOUD_SQL_INSTANCE" ]]; then
+              echo "### Unconfigured fork: verification only, no deployment" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            fail "DATABASE_URL is required for migrations before deployment."
+          fi
+          if [[ -n "$PROJECT_ID" || -n "$CLOUD_SQL_INSTANCE" ]]; then
+            [[ "$HAS_AUTH" == true ]] || fail "Configure Google Cloud authentication."
+          fi
+          if [[ -n "$PROJECT_ID" ]]; then
+            [[ -n "$REGION" ]] || fail "GCP_REGION is required for worker updates."
+            [[ "$RUNTIME" == job || "$RUNTIME" == worker-pool ]] || fail "Invalid PROCESSOR_RUNTIME."
+          else
+            echo "No GCP_PROJECT_ID: no worker update." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$HAS_HOOK" != true ]]; then
+            echo "No web deploy hook. Independent Git deployments are not ordered by this workflow." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+          echo "web=$HAS_HOOK" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -88,60 +135,78 @@ jobs:
   migrate:
     name: Apply database migrations
     needs: verify
+    if: needs.verify.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+      HAS_DEPLOYER_KEY: ${{ secrets.GCP_DEPLOYER_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
-        if: env.DATABASE_URL != ''
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
-        if: env.DATABASE_URL != ''
         with:
           node-version: 22
 
-      # Only needed when the database is Cloud SQL. Managed providers such as
-      # Neon are reached directly through DATABASE_URL.
-      - name: Start Cloud SQL Auth Proxy
-        if: env.DATABASE_URL != '' && vars.CLOUD_SQL_INSTANCE != ''
-        env:
-          CLOUD_SQL_INSTANCE: ${{ vars.CLOUD_SQL_INSTANCE }}
-        run: |
-          curl --fail --silent --show-error --location --output cloud-sql-proxy \
-            https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.14.2/cloud-sql-proxy.linux.amd64
-          chmod +x cloud-sql-proxy
-          nohup ./cloud-sql-proxy "$CLOUD_SQL_INSTANCE" --port 5432 &
-          for _ in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
-              exec 3>&-
-              break
-            fi
-            sleep 1
-          done
-
-      - name: Run migrations
-        if: env.DATABASE_URL != ''
+      - name: Install migration dependencies
         run: |
           corepack enable
           pnpm install --frozen-lockfile --filter @screenly/web...
+
+      # Only needed when the database is Cloud SQL. Managed providers such as
+      # Neon are reached directly through DATABASE_URL.
+      - name: Authenticate Cloud SQL proxy (service account key)
+        if: vars.CLOUD_SQL_INSTANCE != '' && env.HAS_DEPLOYER_KEY == 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          credentials_json: ${{ secrets.GCP_DEPLOYER_KEY }}
+
+      - name: Authenticate Cloud SQL proxy (Workload Identity Federation)
+        if: vars.CLOUD_SQL_INSTANCE != '' && env.HAS_DEPLOYER_KEY != 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Start Cloud SQL Auth Proxy
+        if: vars.CLOUD_SQL_INSTANCE != ''
+        env:
+          CLOUD_SQL_INSTANCE: ${{ vars.CLOUD_SQL_INSTANCE }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/cloud-sql-proxy" \
+            https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.28.4/cloud-sql-proxy.linux.amd64
+          echo "9fe4c977265867453b033db36e2d59953ef1562951477163dd9bf4cced1b8025  $RUNNER_TEMP/cloud-sql-proxy" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cloud-sql-proxy"
+          nohup "$RUNNER_TEMP/cloud-sql-proxy" "$CLOUD_SQL_INSTANCE" --port 5432 --run-connection-test \
+            > "$RUNNER_TEMP/cloud-sql-proxy.log" 2>&1 &
+          proxy_pid=$!
+          for _ in $(seq 1 30); do
+            kill -0 "$proxy_pid"
+            if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Cloud SQL Auth Proxy did not become ready."
+          exit 1
+
+      - name: Run migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          : "${DATABASE_URL:?Missing migration connection}"
           pnpm db:migrate
-
-      # Optional ordering guarantee: trigger the Vercel production deploy only
-      # after the schema is up to date.
-      - name: Trigger Vercel deployment
-        if: env.VERCEL_DEPLOY_HOOK_URL != ''
-        run: curl --fail --silent --show-error -X POST "$VERCEL_DEPLOY_HOOK_URL"
-
-      - name: Skip note
-        if: env.DATABASE_URL == ''
-        run: echo "DATABASE_URL secret not configured; skipping migrations."
+          echo "### Database migrations succeeded" >> "$GITHUB_STEP_SUMMARY"
 
   worker:
     name: Update processing runtime
     needs: migrate
-    if: vars.GCP_PROJECT_ID != ''
+    if: needs.migrate.result == 'success' && vars.GCP_PROJECT_ID != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -153,27 +218,29 @@ jobs:
       PROCESSOR_RUNTIME: ${{ vars.PROCESSOR_RUNTIME != '' && vars.PROCESSOR_RUNTIME || 'worker-pool' }}
       JOB_NAME: ${{ vars.CLOUD_RUN_JOB != '' && vars.CLOUD_RUN_JOB || 'screenly-processor' }}
       WORKER_POOL_NAME: ${{ vars.CLOUD_RUN_WORKER_POOL != '' && vars.CLOUD_RUN_WORKER_POOL || 'screenly-processor-pool' }}
-      GCP_DEPLOYER_KEY: ${{ secrets.GCP_DEPLOYER_KEY }}
+      HAS_DEPLOYER_KEY: ${{ secrets.GCP_DEPLOYER_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Authenticate to Google Cloud (service account key)
-        if: env.GCP_DEPLOYER_KEY != ''
-        uses: google-github-actions/auth@v3
+        if: env.HAS_DEPLOYER_KEY == 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
           credentials_json: ${{ secrets.GCP_DEPLOYER_KEY }}
 
       - name: Authenticate to Google Cloud (Workload Identity Federation)
-        if: env.GCP_DEPLOYER_KEY == ''
-        uses: google-github-actions/auth@v3
+        if: env.HAS_DEPLOYER_KEY != 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Configure Docker for Artifact Registry
         run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
@@ -223,3 +290,24 @@ jobs:
             --instances 1 \
             --region "$REGION" \
             --quiet
+
+  web:
+    name: Request Vercel deployment
+    needs: [verify, migrate, worker]
+    # A missing worker is intentional only when no Google project is configured.
+    if: >-
+      !cancelled() && needs.verify.outputs.web == 'true' &&
+      needs.migrate.result == 'success' &&
+      (needs.worker.result == 'success' || (vars.GCP_PROJECT_ID == '' && needs.worker.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Trigger Vercel deployment
+        env:
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          status="$(curl --proto '=https' --fail --silent --show-error --output /dev/null \
+            --write-out '%{http_code}' -X POST "$VERCEL_DEPLOY_HOOK_URL")"
+          [[ "$status" == 2?? ]]
+          echo "### Vercel accepted the deploy request (completion not verified)" >> "$GITHUB_STEP_SUMMARY"

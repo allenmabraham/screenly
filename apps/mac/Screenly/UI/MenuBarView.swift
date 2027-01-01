@@ -76,6 +76,12 @@ struct MenuBarView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             Spacer()
+            Button("Local recordings") {
+                NSWorkspace.shared.open(UploadCheckpointStore.recordingsDirectory)
+            }
+            .buttonStyle(.plain)
+            .help("Show saved and interrupted recordings in Finder")
+            Spacer()
             Button("Quit") {
                 NSApp.terminate(nil)
             }
@@ -137,12 +143,14 @@ struct MenuBarView: View {
 
         case .preparing:
             statusCard(title: "Preparing capture…", showsProgress: true)
+            Button("Cancel") { appModel.recorder.discard() }
 
         case let .countdown(count):
             statusCard(
                 title: "Recording starts in \(count)…",
                 showsProgress: false
             )
+            Button("Cancel") { appModel.recorder.discard() }
 
         case .recording, .paused:
             HStack {
@@ -191,7 +199,7 @@ struct MenuBarView: View {
                 }
                 ProgressView(value: progress)
                     .tint(Color(red: 0.52, green: 0.45, blue: 0.96))
-                Text("The share link is already in your clipboard.")
+                Text("The team link is copied when the upload starts.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -234,11 +242,13 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("Retry upload") {
-                        appModel.recorder.retryUpload()
+                    if appModel.recorder.canRetryUpload {
+                        Button("Retry upload") {
+                            appModel.recorder.retryUpload()
+                        }
+                        .glassProminentButton()
+                        .tint(Color(red: 0.42, green: 0.34, blue: 0.92))
                     }
-                    .glassProminentButton()
-                    .tint(Color(red: 0.42, green: 0.34, blue: 0.92))
                     Button("Dismiss") {
                         appModel.recorder.reset()
                     }

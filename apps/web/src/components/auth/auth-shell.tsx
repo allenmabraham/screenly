@@ -13,7 +13,7 @@ const HIGHLIGHTS = [
   {
     Icon: ChatIcon,
     title: "Plays inside Slack",
-    body: "Shared links unfurl into an inline player, then update when processing finishes.",
+    body: "Only public links play inline. Team links require workspace sign-in.",
   },
   {
     Icon: UsersIcon,

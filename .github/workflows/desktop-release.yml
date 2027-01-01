@@ -1,7 +1,7 @@
 # Windows and Linux recorder builds.
 #
 # Pull requests build unsigned installers as artifacts. Pushes to main that
-# change the recorder, and manual dispatches, also publish them next to the
+# change the recorder, and manual dispatches from main, publish next to the
 # macOS DMG so /download and /api/releases/<platform>/latest update without a
 # web deploy. `desktop-internal-v*` tags build without publishing.
 #
@@ -9,10 +9,9 @@
 # an existing macOS release bucket works without extra setup):
 #   Repository secrets:
 #     DESKTOP_RELEASE_STORAGE_ACCESS_KEY_ID / _SECRET_ACCESS_KEY
-#     WINDOWS_CERTIFICATE_P12_BASE64, WINDOWS_CERTIFICATE_PASSWORD  optional,
-#                                    sign the Windows installer
+#     WINDOWS_CERTIFICATE_P12_BASE64, WINDOWS_CERTIFICATE_PASSWORD
 #   Repository variables:
-#     DESKTOP_RELEASE_STORAGE_URI, _REGION, _ENDPOINT
+#     SCREENLY_SERVER_URL, DESKTOP_RELEASE_STORAGE_URI, _REGION, _ENDPOINT
 
 name: Release desktop recorder
 
@@ -20,6 +19,8 @@ on:
   pull_request:
     paths:
       - "apps/desktop/**"
+      - ".github/release.mjs"
+      - ".github/release-objects.mjs"
       - ".github/workflows/desktop-release.yml"
   workflow_dispatch:
     inputs:
@@ -32,6 +33,8 @@ on:
       - main
     paths:
       - "apps/desktop/**"
+      - ".github/release.mjs"
+      - ".github/release-objects.mjs"
       - ".github/workflows/desktop-release.yml"
     tags:
       - "desktop-internal-v*"
@@ -50,57 +53,42 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       publish: ${{ steps.release.outputs.publish }}
-    env:
-      STORAGE_ACCESS_KEY_ID: ${{ secrets.DESKTOP_RELEASE_STORAGE_ACCESS_KEY_ID || secrets.MAC_RELEASE_STORAGE_ACCESS_KEY_ID }}
-      STORAGE_SECRET_ACCESS_KEY: ${{ secrets.DESKTOP_RELEASE_STORAGE_SECRET_ACCESS_KEY || secrets.MAC_RELEASE_STORAGE_SECRET_ACCESS_KEY }}
-      STORAGE_REGION: ${{ vars.DESKTOP_RELEASE_STORAGE_REGION || vars.MAC_RELEASE_STORAGE_REGION }}
-      STORAGE_URI: ${{ vars.DESKTOP_RELEASE_STORAGE_URI || vars.MAC_RELEASE_STORAGE_URI }}
-      DISPATCH_VERSION: ${{ inputs.version }}
+      server: ${{ steps.release.outputs.server }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve version and publishing
         id: release
+        env:
+          SCREENLY_SERVER_URL: ${{ vars.SCREENLY_SERVER_URL }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: node .github/release.mjs desktop
+
+      - name: Require release configuration
+        if: github.ref == 'refs/heads/main'
+        env:
+          HAS_SIGNING: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          HAS_ACCESS_KEY: ${{ secrets.DESKTOP_RELEASE_STORAGE_ACCESS_KEY_ID != '' || secrets.MAC_RELEASE_STORAGE_ACCESS_KEY_ID != '' }}
+          HAS_SECRET_KEY: ${{ secrets.DESKTOP_RELEASE_STORAGE_SECRET_ACCESS_KEY != '' || secrets.MAC_RELEASE_STORAGE_SECRET_ACCESS_KEY != '' }}
+          STORAGE_REGION: ${{ vars.DESKTOP_RELEASE_STORAGE_REGION || vars.MAC_RELEASE_STORAGE_REGION }}
+          STORAGE_URI: ${{ vars.DESKTOP_RELEASE_STORAGE_URI || vars.MAC_RELEASE_STORAGE_URI }}
         run: |
-          storage_configured=true
-          for variable in STORAGE_ACCESS_KEY_ID STORAGE_SECRET_ACCESS_KEY STORAGE_REGION STORAGE_URI; do
-            if [[ -z "${!variable:-}" ]]; then
-              storage_configured=false
-            fi
-          done
-
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            version="${GITHUB_REF_NAME#desktop-internal-v}"
-            publish=false
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            version="$DISPATCH_VERSION"
-            publish=true
-            if [[ "$storage_configured" != "true" ]]; then
-              echo "::error::Release storage is not configured."
-              exit 1
-            fi
-          else
-            version="$(node -p "require('./apps/desktop/package.json').version")"
-            if [[ "$GITHUB_EVENT_NAME" == "push" && "$storage_configured" == "true" ]]; then
-              publish=true
-            else
-              publish=false
-            fi
-          fi
-
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release version: $version"
+          if [[ "$HAS_SIGNING" != true || "$HAS_ACCESS_KEY" != true || "$HAS_SECRET_KEY" != true ||
+                -z "$STORAGE_REGION" || "$STORAGE_URI" != s3://?* ]]; then
+            echo "::error::Windows signing and release storage are required."
+            echo "### Desktop not published: incomplete signing or storage configuration" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "branch" && "$publish" != "true" ]]; then
-            echo "::warning::Release storage is not configured; building installers without publishing."
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
   package:
     name: Package (${{ matrix.name }})
     needs: settings
+    outputs:
+      windows_sha256: ${{ steps.checksums.outputs.windows_sha256 }}
+      appimage_sha256: ${{ steps.checksums.outputs.appimage_sha256 }}
+      deb_sha256: ${{ steps.checksums.outputs.deb_sha256 }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -118,8 +106,11 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.settings.outputs.version }}
+      PUBLISH: ${{ needs.settings.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -144,43 +135,108 @@ jobs:
       - name: Typecheck
         run: pnpm --filter @screenly/desktop typecheck
 
-      - name: Configure Windows code signing
-        if: runner.os == 'Windows'
+      - name: Build recorder
+        working-directory: apps/desktop
         env:
-          CERTIFICATE_P12_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 }}
-          CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          SCREENLY_SERVER_URL: ${{ needs.settings.outputs.server }}
         run: |
-          if [[ -n "${CERTIFICATE_P12_BASE64:-}" && -n "${CERTIFICATE_PASSWORD:-}" ]]; then
-            {
-              echo "CSC_LINK=$CERTIFICATE_P12_BASE64"
-              echo "CSC_KEY_PASSWORD=$CERTIFICATE_PASSWORD"
-            } >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$PUBLISH" == true && -n "$SCREENLY_SERVER_URL" ]]
           else
-            echo "::warning::No Windows signing certificate is configured; the installer is unsigned."
-            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+            unset SCREENLY_SERVER_URL
+          fi
+          node scripts/build.mjs
+          if [[ "$PUBLISH" == true ]]; then
+            grep -Fq -- "$SCREENLY_SERVER_URL" dist/main.js || {
+              echo "::error::The recorder bundle does not contain the configured server origin."
+              exit 1
+            }
           fi
 
       - name: Build installers
         working-directory: apps/desktop
+        env:
+          WIN_CSC_LINK: ${{ runner.os == 'Windows' && github.ref == 'refs/heads/main' && secrets.WINDOWS_CERTIFICATE_P12_BASE64 || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && github.ref == 'refs/heads/main' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
         run: |
-          node scripts/build.mjs
-          pnpm exec electron-builder ${{ matrix.builder }} --publish never \
+          signing=()
+          if [[ "$RUNNER_OS" == Windows && "$PUBLISH" == true ]]; then
+            signing=(-c.forceCodeSigning=true)
+          else
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          pnpm exec electron-builder ${{ matrix.builder }} --x64 --publish never "${signing[@]}" \
             "-c.extraMetadata.version=$VERSION"
 
-      - name: Write checksums
+      - name: Verify NSIS payload architecture and release signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
         working-directory: apps/desktop/release
         run: |
-          shopt -s nullglob
-          for file in *.exe *.AppImage *.deb; do
-            sha256sum "$file" | awk '{ print $1 }' > "$file.sha256"
-            echo "$file $(cat "$file.sha256")"
+          $installer = "Screenly-Setup-$env:VERSION.exe"
+          # The NSIS bootstrapper can be 32-bit. Inspect the embedded app, not the stub.
+          7z e -y -tNSIS $installer -r app-64.7z
+          if ($LASTEXITCODE -ne 0) { throw "Cannot extract NSIS payload" }
+          7z e -y app-64.7z Screenly.exe
+          if ($LASTEXITCODE -ne 0) { throw "Cannot extract Screenly.exe" }
+          Add-Type -AssemblyName System.Reflection.Metadata
+          $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead((Resolve-Path Screenly.exe).Path))
+          try {
+            if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64') { throw "Expected x64 recorder" }
+          } finally {
+            $pe.Dispose()
+          }
+          if ($env:PUBLISH -eq 'true') {
+            $signer = $null
+            foreach ($file in @($installer, 'Screenly.exe')) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $file
+              if ($sig.Status -ne 'Valid' -or !$sig.SignerCertificate -or !$sig.TimeStamperCertificate) {
+                throw "Missing or invalid timestamped Authenticode signature on $file"
+              }
+              if ($signer -and $signer -ne $sig.SignerCertificate.Thumbprint) { throw "Signer mismatch" }
+              $signer = $sig.SignerCertificate.Thumbprint
+            }
+          }
+
+      - name: Verify AppImage and Debian package
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop/release
+        run: |
+          set -euo pipefail
+          image="Screenly-$VERSION-x86_64.AppImage"
+          deb="screenly_${VERSION}_amd64.deb"
+          # AppImage type 2 magic, in addition to the ELF machine field.
+          [[ "$(od -An -tx1 -j8 -N3 "$image" | tr -d ' ')" == 414902 ]]
+          [[ "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
+          [[ "$(dpkg-deb -f "$deb" Package)" == screenly ]]
+          [[ "$(dpkg-deb -f "$deb" Version)" == "${VERSION//-/~}" ]]
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/deb"
+          for file in "$image" "$RUNNER_TEMP/deb/opt/Screenly/screenly"; do
+            LC_ALL=C readelf -h "$file" | grep 'Machine:.*X86-64'
           done
+
+      - name: Record verified artifact digests
+        id: checksums
+        working-directory: apps/desktop/release
+        run: |
+          set -euo pipefail
+          checksum() {
+            [[ -s "$1" && ! -L "$1" ]]
+            sha256sum "$1" | awk '{ print $1 }' > "$1.sha256"
+            echo "${2}_sha256=$(cat "$1.sha256")" >> "$GITHUB_OUTPUT"
+          }
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            checksum "Screenly-Setup-$VERSION.exe" windows
+          else
+            checksum "Screenly-$VERSION-x86_64.AppImage" appimage
+            checksum "screenly_${VERSION}_amd64.deb" deb
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: screenly-desktop-${{ runner.os }}-${{ needs.settings.outputs.version }}
           path: |
-            apps/desktop/release/*.exe
+            apps/desktop/release/Screenly-Setup-*.exe
             apps/desktop/release/*.AppImage
             apps/desktop/release/*.deb
             apps/desktop/release/*.sha256
@@ -191,50 +247,57 @@ jobs:
     needs:
       - settings
       - package
-    if: needs.settings.outputs.publish == 'true'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.settings.outputs.version }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.DESKTOP_RELEASE_STORAGE_ACCESS_KEY_ID || secrets.MAC_RELEASE_STORAGE_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.DESKTOP_RELEASE_STORAGE_SECRET_ACCESS_KEY || secrets.MAC_RELEASE_STORAGE_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: ${{ vars.DESKTOP_RELEASE_STORAGE_REGION || vars.MAC_RELEASE_STORAGE_REGION }}
-      STORAGE_URI: ${{ vars.DESKTOP_RELEASE_STORAGE_URI || vars.MAC_RELEASE_STORAGE_URI }}
-      STORAGE_ENDPOINT_URL: ${{ vars.DESKTOP_RELEASE_STORAGE_ENDPOINT || vars.MAC_RELEASE_STORAGE_ENDPOINT }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install locked release storage SDK
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts --prod --filter @screenly/web
+
       - uses: actions/download-artifact@v4
         with:
           pattern: screenly-desktop-*-${{ needs.settings.outputs.version }}
           merge-multiple: true
           path: release
 
+      - name: Check every download against the packaging jobs before any upload
+        working-directory: release
+        env:
+          WINDOWS_SHA256: ${{ needs.package.outputs.windows_sha256 }}
+          APPIMAGE_SHA256: ${{ needs.package.outputs.appimage_sha256 }}
+          DEB_SHA256: ${{ needs.package.outputs.deb_sha256 }}
+        run: |
+          set -euo pipefail
+          verify() {
+            [[ -s "$1" && ! -L "$1" && "$2" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$(cat "$1.sha256")" == "$2" ]]
+            printf '%s  %s\n' "$2" "$1" | sha256sum --check --strict
+          }
+          verify "Screenly-Setup-$VERSION.exe" "$WINDOWS_SHA256"
+          verify "Screenly-$VERSION-x86_64.AppImage" "$APPIMAGE_SHA256"
+          verify "screenly_${VERSION}_amd64.deb" "$DEB_SHA256"
+
       - name: Publish versioned and latest downloads
         working-directory: release
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DESKTOP_RELEASE_STORAGE_ACCESS_KEY_ID || secrets.MAC_RELEASE_STORAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DESKTOP_RELEASE_STORAGE_SECRET_ACCESS_KEY || secrets.MAC_RELEASE_STORAGE_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.DESKTOP_RELEASE_STORAGE_REGION || vars.MAC_RELEASE_STORAGE_REGION }}
+          STORAGE_URI: ${{ vars.DESKTOP_RELEASE_STORAGE_URI || vars.MAC_RELEASE_STORAGE_URI }}
+          STORAGE_ENDPOINT_URL: ${{ vars.DESKTOP_RELEASE_STORAGE_ENDPOINT || vars.MAC_RELEASE_STORAGE_ENDPOINT }}
         run: |
-          endpoint_args=()
-          if [[ -n "${STORAGE_ENDPOINT_URL:-}" ]]; then
-            endpoint_args+=(--endpoint-url "$STORAGE_ENDPOINT_URL")
-          fi
-
-          publish() {
-            local file="$1" latest="$2" content_type="$3"
-            local sha256
-            sha256="$(cat "$file.sha256")"
-            for name in "$file" "$latest"; do
-              aws "${endpoint_args[@]}" s3 cp "$file" "$STORAGE_URI/$name" \
-                --content-type "$content_type" \
-                --metadata "version=$VERSION,sha256=$sha256"
-            done
-            aws "${endpoint_args[@]}" s3 cp "$file.sha256" "$STORAGE_URI/$latest.sha256" \
-              --content-type text/plain
-          }
-
-          publish "Screenly-Setup-$VERSION.exe" "Screenly-Setup-latest.exe" \
-            application/vnd.microsoft.portable-executable
-          publish "Screenly-$VERSION-x86_64.AppImage" "Screenly-latest-x86_64.AppImage" \
-            application/octet-stream
-          publish "screenly_${VERSION}_amd64.deb" "screenly-latest-amd64.deb" \
-            application/vnd.debian.binary-package
-
+          node "$GITHUB_WORKSPACE/.github/release-objects.mjs" desktop
           {
             echo "### Desktop recorder $VERSION published"
             echo

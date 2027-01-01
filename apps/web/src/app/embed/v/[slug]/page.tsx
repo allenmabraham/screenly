@@ -2,11 +2,12 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 
-import { getPublicVideoBySlug } from "@/features/videos/video-service";
+import { getVideoBySlug } from "@/features/videos/video-service";
 
 export const dynamic = "force-dynamic";
 
-const getVideo = cache(getPublicVideoBySlug);
+// Embeds may appear on arbitrary sites. Never use the visitor's session here.
+const getVideo = cache((slug: string) => getVideoBySlug(slug));
 
 export async function generateMetadata({
   params,

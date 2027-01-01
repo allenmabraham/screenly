@@ -111,7 +111,7 @@ function SetupForm({ snapshot }: { snapshot: AppSnapshot }) {
       <header className="row row--between">
         <div>
           <h1 className="title">New recording</h1>
-          <p className="muted">Choose what you want to share.</p>
+          <p className="muted">Team only. Stop copies the team link and opens it in your browser.</p>
         </div>
         <Button onClick={() => void command({ type: "closeWindow" })} variant="ghost">
           Cancel
@@ -258,10 +258,14 @@ function SetupForm({ snapshot }: { snapshot: AppSnapshot }) {
         </div>
       ) : null}
       {failure ? <Message tone="danger">{failure}</Message> : null}
+      {snapshot.platform === "linux" && mode !== "window" && (
+        <p className="muted small">Screen capture may include controls and notifications. Close sensitive windows first.</p>
+      )}
 
       <footer className="row row--between setup__footer">
         <span className="muted small row">
           <Icon name="keyboard" size={14} /> {snapshot.hotkey.label}
+          {preferences.efficientCapture && " · 15 fps · up to 1920 px"}
         </span>
         <Button busy={starting} disabled={!canStart} icon="record" onClick={start} size="lg" variant="primary">
           {mode === "area" ? "Select area…" : "Start recording"}

@@ -58,7 +58,13 @@ export async function POST(request: Request) {
       name,
       authentication.user.id,
     );
-    return Response.json(token, { status: 201 });
+    if (!token) {
+      return workspaceForbiddenResponse();
+    }
+    return Response.json(token, {
+      status: 201,
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return apiErrorResponse(error);
   }

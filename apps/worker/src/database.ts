@@ -4,7 +4,6 @@ import type { WorkerConfig } from "./config.js";
 
 export type VideoJob = {
   id: string;
-  slug: string;
   title: string;
   recorderName: string;
   sourceObjectKey: string;
@@ -100,7 +99,6 @@ export class VideoRepository {
       where videos.id = attempt.video_id
       returning
         videos.id,
-        videos.slug,
         videos.title,
         videos.recorder_name as "recorderName",
         videos.source_object_key as "sourceObjectKey",
@@ -162,7 +160,6 @@ export class VideoRepository {
       where videos.id = attempt.video_id
       returning
         videos.id,
-        videos.slug,
         videos.title,
         videos.recorder_name as "recorderName",
         videos.source_object_key as "sourceObjectKey",
@@ -333,12 +330,13 @@ export class VideoRepository {
     const rows = (await this.sql`
       select
         id,
-        slug,
+        public_slug as slug,
         title,
         recorder_name as "recorderName",
         status
       from videos
       where id = ${videoID}::uuid
+        and public_slug is not null
         and status in ('ready', 'failed')
       limit 1
     `) as unknown as SlackVideo[];
@@ -394,14 +392,57 @@ export class VideoRepository {
     `) as unknown as PendingSlackUnfurl[];
   }
 
-  async markSlackUnfurlAttempt(unfurlID: string) {
-    await this.sql`
-      update slack_unfurls
+  async nextFailedSlackUnfurl(origin: string) {
+    // One target per idle sweep. A fixed window from creation bounds retries
+    // even if the worker restarts or the Slack configuration stays invalid.
+    const rows = (await this.sql`
+      select
+        u.id,
+        u.video_id as "videoID",
+        u.channel_id as "channelId",
+        u.message_ts as "messageTs",
+        u.unfurl_id as "unfurlId",
+        u.source,
+        u.shared_url as "sharedUrl"
+      from slack_unfurls u
+      join videos v on v.id = u.video_id
+      where u.final_delivered_at is null and u.last_error is not null
+        and u.created_at > now() - interval '1 hour'
+        and u.last_attempt_at < now() - interval '5 minutes'
+        and v.public_slug is not null and v.status in ('ready', 'failed')
+        and u.shared_url in (
+          ${origin} || '/v/' || v.public_slug,
+          ${origin} || '/v/' || v.public_slug || '/'
+        )
+      order by u.last_attempt_at
+      limit 1
+    `) as unknown as Array<PendingSlackUnfurl & { videoID: string }>;
+    return rows[0] ?? null;
+  }
+
+  async markSlackUnfurlAttempt(
+    target: PendingSlackUnfurl,
+    video: SlackVideo,
+    idleRetry: boolean,
+  ) {
+    const rows = await this.sql`
+      update slack_unfurls u
       set
         last_attempt_at = now(),
         updated_at = now()
-      where id = ${unfurlID}::uuid
+      from videos v
+      where u.id = ${target.id}::uuid
+        and u.shared_url = ${target.sharedUrl}
+        and u.video_id = v.id and v.id = ${video.id}::uuid
+        and v.public_slug = ${video.slug}
+        and v.status = ${video.status}::video_status
+        and u.final_delivered_at is null
+        and (not ${idleRetry}::boolean or (
+          u.last_error is not null and u.last_attempt_at < now() - interval '5 minutes'
+        ))
+      returning u.id
     `;
+    return rows.length > 0;
   }
 
   async markSlackUnfurlDelivered(

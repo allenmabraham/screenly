@@ -1,7 +1,6 @@
 import {
   getRelease,
   getReleaseFileName,
-  getReleaseObjectKey,
   isReleasePlatform,
 } from "@/lib/release";
 import {
@@ -22,15 +21,15 @@ export async function GET(
     return unknownPlatformResponse();
   }
 
-  const release = await getRelease(platform);
+  // External fallback URLs are linked directly on /download, never redirected
+  // by this storage-only endpoint. Pin this response to the immutable build.
+  const release = await getRelease(platform, true);
   if (!release) {
     return releaseUnavailableResponse(platform);
   }
 
-  const signedURL = await getDownloadUrl(
-    getReleaseObjectKey(platform),
-    getReleaseFileName(platform, release.version),
-  );
+  const name = getReleaseFileName(platform, release.version);
+  const signedURL = await getDownloadUrl(`releases/${name}`, name);
 
   return Response.redirect(signedURL, 307);
 }

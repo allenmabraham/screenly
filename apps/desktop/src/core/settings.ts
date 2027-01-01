@@ -9,6 +9,7 @@ import { DEFAULT_HOTKEY, type HotkeyChoice, isHotkeyChoice } from "./hotkeys";
 import { isAllowedServerURL } from "./server-url";
 
 export const PRODUCTION_SERVER_URL =
+  process.env.SCREENLY_SERVER_URL ||
   "https://screenly-web-271658039719.us-central1.run.app";
 
 export interface SecretVault {
@@ -28,6 +29,7 @@ export type EditablePreferences = {
   recorderName: string;
   capturesSystemAudio: boolean;
   capturesMicrophone: boolean;
+  efficientCapture: boolean;
   showsWebcam: boolean;
   microphoneDeviceID: string | null;
   cameraDeviceID: string | null;
@@ -36,6 +38,7 @@ export type EditablePreferences = {
 
 type Preferences = EditablePreferences & {
   hasCompletedOnboarding: boolean;
+  userID: string | null;
   username: string;
   email: string;
   workspaces: AuthWorkspace[];
@@ -90,6 +93,9 @@ export class RecorderSettings {
   get capturesMicrophone() {
     return this.preferences.capturesMicrophone;
   }
+  get efficientCapture() {
+    return this.preferences.efficientCapture;
+  }
   get showsWebcam() {
     return this.preferences.showsWebcam;
   }
@@ -107,6 +113,9 @@ export class RecorderSettings {
   }
   get username() {
     return this.preferences.username;
+  }
+  get userID() {
+    return this.preferences.userID;
   }
   get email() {
     return this.preferences.email;
@@ -138,6 +147,7 @@ export class RecorderSettings {
   get isAuthenticated() {
     return (
       this.sessionToken.length > 0 &&
+      !!this.preferences.userID &&
       this.username.length > 0 &&
       this.activeWorkspaceID !== null &&
       this.apiToken.length > 0
@@ -159,6 +169,7 @@ export class RecorderSettings {
     for (const key of [
       "capturesSystemAudio",
       "capturesMicrophone",
+      "efficientCapture",
       "showsWebcam",
     ] as const) {
       if (typeof changes[key] === "boolean") {
@@ -271,6 +282,7 @@ export class RecorderSettings {
     this.apiTokenValue = "";
     this.commit({
       ...this.preferences,
+      userID: null,
       username: "",
       email: "",
       workspaces: [],
@@ -308,7 +320,7 @@ export class RecorderSettings {
 }
 
 function userFields(user: AuthUser) {
-  return { username: user.username, email: user.email };
+  return { userID: user.id, username: user.username, email: user.email };
 }
 
 function readPreferences(
@@ -325,11 +337,13 @@ function readPreferences(
     recorderName: string("recorderName") ?? defaultRecorderName,
     capturesSystemAudio: boolean("capturesSystemAudio", true),
     capturesMicrophone: boolean("capturesMicrophone", true),
+    efficientCapture: boolean("efficientCapture", false),
     showsWebcam: boolean("showsWebcam", false),
     microphoneDeviceID: string("microphoneDeviceID") || null,
     cameraDeviceID: string("cameraDeviceID") || null,
     hotkey: isHotkeyChoice(stored.hotkey) ? stored.hotkey : DEFAULT_HOTKEY,
     hasCompletedOnboarding: boolean("hasCompletedOnboarding", false),
+    userID: string("userID"),
     username: string("username") ?? "",
     email: string("email") ?? "",
     workspaces: readWorkspaces(stored.workspaces),

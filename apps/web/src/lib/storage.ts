@@ -12,35 +12,36 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
-import { getServerEnv } from "@/lib/env";
+import { getServerEnv } from "./env";
 
 const UPLOAD_URL_TTL_SECONDS = 15 * 60;
-const PLAYBACK_URL_TTL_SECONDS = 60 * 60;
 const DOWNLOAD_URL_TTL_SECONDS = 15 * 60;
 
 let client: S3Client | undefined;
+let uploadClient: S3Client | undefined;
 
-function getStorageClient() {
-  if (!client) {
-    const env = getServerEnv();
-    client = new S3Client({
-      region: env.STORAGE_BACKEND === "gcs" ? "auto" : env.STORAGE_REGION,
-      endpoint:
-        env.STORAGE_BACKEND === "gcs"
-          ? "https://storage.googleapis.com"
-          : env.STORAGE_ENDPOINT,
-      forcePathStyle:
-        env.STORAGE_BACKEND === "gcs"
-          ? false
-          : env.STORAGE_FORCE_PATH_STYLE,
-      credentials: {
-        accessKeyId: env.STORAGE_ACCESS_KEY_ID,
-        secretAccessKey: env.STORAGE_SECRET_ACCESS_KEY,
-      },
-    });
-  }
-
-  return client;
+function getStorageClient(forUpload = false) {
+  const env = getServerEnv();
+  const separateEndpoint =
+    forUpload && env.STORAGE_BACKEND === "s3" && env.STORAGE_UPLOAD_ENDPOINT;
+  const existing = separateEndpoint ? uploadClient : client;
+  if (existing) return existing;
+  const storage = new S3Client({
+    region: env.STORAGE_BACKEND === "gcs" ? "auto" : env.STORAGE_REGION,
+    endpoint:
+      env.STORAGE_BACKEND === "gcs"
+        ? "https://storage.googleapis.com"
+        : separateEndpoint || env.STORAGE_ENDPOINT,
+    forcePathStyle:
+      env.STORAGE_BACKEND === "gcs" ? false : env.STORAGE_FORCE_PATH_STYLE,
+    credentials: {
+      accessKeyId: env.STORAGE_ACCESS_KEY_ID,
+      secretAccessKey: env.STORAGE_SECRET_ACCESS_KEY,
+    },
+  });
+  if (separateEndpoint) uploadClient = storage;
+  else client = storage;
+  return storage;
 }
 
 export async function createMultipartUpload(input: {
@@ -54,6 +55,7 @@ export async function createMultipartUpload(input: {
       Bucket: env.STORAGE_BUCKET,
       Key: input.key,
       ContentType: input.contentType,
+      CacheControl: "private, no-store",
       Metadata: {
         title: input.title,
       },
@@ -61,7 +63,9 @@ export async function createMultipartUpload(input: {
   );
 
   if (!result.UploadId) {
-    throw new Error("The storage provider did not return a multipart upload ID.");
+    throw new Error(
+      "The storage provider did not return a multipart upload ID.",
+    );
   }
 
   return result.UploadId;
@@ -78,7 +82,7 @@ export async function signUploadParts(input: {
     input.partNumbers.map(async (partNumber) => ({
       partNumber,
       url: await getSignedUrl(
-        getStorageClient(),
+        getStorageClient(true),
         new UploadPartCommand({
           Bucket: env.STORAGE_BUCKET,
           Key: input.key,
@@ -110,23 +114,23 @@ export async function completeMultipartUpload(input: {
   );
 }
 
-export async function objectExists(key: string) {
+export async function objectSize(key: string) {
   const env = getServerEnv();
 
   try {
-    await getStorageClient().send(
+    const object = await getStorageClient().send(
       new HeadObjectCommand({
         Bucket: env.STORAGE_BUCKET,
         Key: key,
       }),
     );
-    return true;
+    return object.ContentLength ?? null;
   } catch (error) {
     if (
       error instanceof Error &&
       (error.name === "NotFound" || error.name === "NoSuchKey")
     ) {
-      return false;
+      return null;
     }
 
     throw error;
@@ -160,21 +164,56 @@ export async function abortMultipartUpload(input: {
   );
 }
 
-export async function getPlaybackUrl(key: string) {
-  const env = getServerEnv();
-
-  if (env.STORAGE_PUBLIC_BASE_URL) {
-    return `${env.STORAGE_PUBLIC_BASE_URL.replace(/\/$/, "")}/${encodeObjectKey(key)}`;
+// Never hand out a bearer URL that can keep serving a revoked recording.
+// Stream without buffering the file, including range requests from the player.
+export async function streamMedia(
+  request: Request,
+  key: string,
+  contentType: string,
+) {
+  const range = request.headers.get("range");
+  if (range && !/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) {
+    return new Response(null, { status: 416 });
   }
-
-  return getSignedUrl(
-    getStorageClient(),
-    new GetObjectCommand({
-      Bucket: env.STORAGE_BUCKET,
-      Key: key,
-    }),
-    { expiresIn: PLAYBACK_URL_TTL_SECONDS },
-  );
+  const input = {
+    Bucket: getServerEnv().STORAGE_BUCKET,
+    Key: key,
+    Range: range ?? undefined,
+  };
+  const options = { abortSignal: request.signal };
+  try {
+    const client = getStorageClient();
+    const result =
+      request.method === "HEAD"
+        ? await client.send(new HeadObjectCommand(input), options)
+        : await client.send(new GetObjectCommand(input), options);
+    const headers = new Headers({
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, no-store",
+      "Content-Type": contentType,
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (result.ContentLength !== undefined) {
+      headers.set("Content-Length", String(result.ContentLength));
+    }
+    if (result.ContentRange) headers.set("Content-Range", result.ContentRange);
+    const body = "Body" in result ? result.Body?.transformToWebStream() : null;
+    return new Response(body, {
+      status: result.ContentRange ? 206 : 200,
+      headers,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "InvalidRange") {
+      return new Response(null, { status: 416 });
+    }
+    if (
+      error instanceof Error &&
+      ["NoSuchKey", "NotFound"].includes(error.name)
+    ) {
+      return new Response(null, { status: 404 });
+    }
+    throw error;
+  }
 }
 
 export async function getDownloadUrl(key: string, fileName: string) {
@@ -193,7 +232,9 @@ export async function getDownloadUrl(key: string, fileName: string) {
 }
 
 export async function deleteObjects(keys: Array<string | null>) {
-  const objectKeys = [...new Set(keys.filter((key): key is string => Boolean(key)))];
+  const objectKeys = [
+    ...new Set(keys.filter((key): key is string => Boolean(key))),
+  ];
 
   if (objectKeys.length === 0) {
     return;
@@ -229,7 +270,9 @@ export async function deleteObjectPrefix(prefix: string) {
         ContinuationToken: continuationToken,
       }),
     );
-    await deleteObjects(result.Contents?.map((object) => object.Key ?? null) ?? []);
+    await deleteObjects(
+      result.Contents?.map((object) => object.Key ?? null) ?? [],
+    );
     continuationToken = result.NextContinuationToken;
   } while (continuationToken);
 }
@@ -249,8 +292,4 @@ export async function checkStorageConnectivity(abortSignal?: AbortSignal) {
     }),
     { abortSignal },
   );
-}
-
-function encodeObjectKey(key: string) {
-  return key.split("/").map(encodeURIComponent).join("/");
 }

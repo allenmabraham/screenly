@@ -1,3 +1,5 @@
+import type { MediaProbe } from "./media.js";
+
 export type ProcessingStage =
   | "downloading"
   | "inspecting"
@@ -273,20 +275,22 @@ export class ProcessingProgressReporter {
 export function createStagePlan(input: {
   durationSeconds: number;
   sizeBytes: number;
-  needsTranscode: boolean;
+  playback: MediaProbe["playback"];
   needsHls: boolean;
 }): StageEstimate[] {
   const duration = Math.max(1, input.durationSeconds);
   const sourceMebibytes = Math.max(1, input.sizeBytes / (1_024 * 1_024));
-  const estimatedPlaybackMebibytes = input.needsTranscode
+  const estimatedPlaybackMebibytes = input.playback === "encode"
     ? Math.min(sourceMebibytes, (duration * 2_000_000) / 8 / (1_024 * 1_024))
     : sourceMebibytes;
   const plan: StageEstimate[] = [];
 
-  if (input.needsTranscode) {
+  if (input.playback !== "source") {
     plan.push({
       stage: "transcoding",
-      estimatedSeconds: Math.max(5, duration / 1.2),
+      estimatedSeconds: input.playback === "encode"
+        ? Math.max(5, duration / 1.2)
+        : Math.max(0.5, duration / 50, sourceMebibytes / 100),
     });
     plan.push({
       stage: "uploading_playback",

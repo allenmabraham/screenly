@@ -27,7 +27,7 @@ const STEPS = [
   {
     number: "02",
     title: "Share",
-    body: "The link is on your clipboard before the upload finishes. Paste it anywhere.",
+    body: "Paste the team link while the upload runs. Only workspace members can watch.",
   },
   {
     number: "03",
@@ -50,7 +50,7 @@ const FEATURES = [
   {
     Icon: ChatIcon,
     title: "Plays inside Slack",
-    body: "Pasted links unfurl into an inline player and update in place when the recording is ready.",
+    body: "Create a public link for inline playback in Slack. Revoke it from your library at any time.",
   },
   {
     Icon: UsersIcon,

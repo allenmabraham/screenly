@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 
 import { parseServerEnv } from "./env";
 
 const baseEnvironment = {
   DATABASE_URL: "postgresql://screenly:secret@127.0.0.1:5432/screenly",
-  SESSION_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef",
+  SESSION_SECRET: randomUUID(),
   STORAGE_ACCESS_KEY_ID: "access",
   STORAGE_BUCKET: "screenly",
   STORAGE_SECRET_ACCESS_KEY: "a-real-looking-storage-secret",
@@ -18,7 +19,32 @@ test("development accepts the minimal configuration without APP_URL", () => {
   assert.equal(env.APP_URL, undefined);
   assert.equal(env.PROCESSOR_MODE, "manual");
   assert.equal(env.DATABASE_MAX_CONNECTIONS, 5);
+  assert.equal(env.MAX_RECORDING_BYTES, 1024 ** 3);
   assert.equal(env.STORAGE_FORCE_PATH_STYLE, false);
+});
+
+test("production requires a clean origin, bounded uploads and private media", () => {
+  const production = {
+    ...baseEnvironment,
+    NODE_ENV: "production",
+    APP_URL: "https://example.org",
+  };
+  assert.throws(
+    () => parseServerEnv({ ...production, APP_URL: "https://example.org/app" }),
+    /origin/,
+  );
+  assert.throws(
+    () => parseServerEnv({ ...production, MAX_RECORDING_BYTES: "0" }),
+    /MAX_RECORDING_BYTES/,
+  );
+  assert.throws(
+    () =>
+      parseServerEnv({
+        ...production,
+        STORAGE_PUBLIC_BASE_URL: "https://media.example.org",
+      }),
+    /private/,
+  );
 });
 
 test("production requires an https APP_URL", () => {
@@ -90,7 +116,8 @@ test("short session secrets and upload tokens are rejected", () => {
     /UPLOAD_API_TOKEN/,
   );
   assert.equal(
-    parseServerEnv({ ...baseEnvironment, UPLOAD_API_TOKEN: "" }).UPLOAD_API_TOKEN,
+    parseServerEnv({ ...baseEnvironment, UPLOAD_API_TOKEN: "" })
+      .UPLOAD_API_TOKEN,
     undefined,
   );
 });

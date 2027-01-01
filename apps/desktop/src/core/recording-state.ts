@@ -5,9 +5,9 @@ export type RecordingState =
   | { kind: "recording" }
   | { kind: "paused" }
   | { kind: "finishing" }
-  | { kind: "uploading"; progress: number }
+  | { kind: "uploading"; progress: number; linkCopied?: boolean }
   | { kind: "uploaded"; shareURL: string }
-  | { kind: "failed"; message: string };
+  | { kind: "failed"; message: string; canRetry?: boolean; unqueued?: boolean; failedCount?: number };
 
 export function isActiveState(state: RecordingState) {
   return (
@@ -27,7 +27,8 @@ export function isCapturingState(state: RecordingState) {
 }
 
 export function canChangeAuthentication(state: RecordingState) {
-  return state.kind === "idle" || state.kind === "uploaded";
+  return state.kind === "idle" || state.kind === "uploaded" ||
+    (state.kind === "failed" && !state.unqueued);
 }
 
 export function formatElapsed(totalSeconds: number) {

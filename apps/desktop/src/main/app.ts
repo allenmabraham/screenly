@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   clipboard,
   desktopCapturer,
+  dialog,
   type Display,
   globalShortcut,
   ipcMain,
@@ -13,7 +14,7 @@ import {
   shell,
   systemPreferences,
 } from "electron";
-import { hostname, userInfo } from "node:os";
+import { hostname } from "node:os";
 
 import { AccountController } from "../core/account";
 import { AuthService } from "../core/auth";
@@ -43,6 +44,7 @@ import {
   type StartRecordingRequest,
 } from "../shared/ipc";
 import { RecordingHUD, RegionSelector, WebcamBubble } from "./overlays";
+import { CaptureHost } from "./capture-host";
 import { RecordingController } from "./recording-controller";
 import {
   JSONPreferencesFile,
@@ -83,7 +85,7 @@ export class ScreenlyApp {
 
   constructor(readonly isWayland: boolean) {
     this.settings = new RecorderSettings(new JSONPreferencesFile(), this.vault, {
-      recorderName: defaultRecorderName(),
+      recorderName: "Screenly user",
     });
     this.account = new AccountController({
       settings: this.settings,
@@ -97,6 +99,7 @@ export class ScreenlyApp {
       this.fetchImpl,
       recordingsDirectory(),
       {
+        createCapture: (onEvent) => new CaptureHost(onEvent),
         onShareLink: (receipt, opensSharePage) => {
           clipboard.writeText(receipt.shareURL);
           if (opensSharePage) {
@@ -128,7 +131,7 @@ export class ScreenlyApp {
       openShareURL: (url) => openExternalURL(url),
       openLibrary: () => this.openLibrary(),
       openSettings: () => this.showSettings(),
-      quit: () => app.quit(),
+      quit: () => this.requestQuit(),
     });
 
     this.settings.onChange(() => {
@@ -163,13 +166,41 @@ export class ScreenlyApp {
     }
   }
 
-  shutdown() {
+  private requestQuit() {
+    const state = this.recorder.state;
+    if (state.kind === "finishing" || (state.kind === "failed" && state.unqueued)) {
+      this.showControlCenter();
+      return;
+    }
+    if (isCapturingState(state)) {
+      const choice = dialog.showMessageBoxSync({
+        type: "warning",
+        message: "Stop this recording and save it for upload before quitting?",
+        buttons: ["Keep recording", "Save and quit"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice !== 1) return;
+      // Wait for the queue write, not the upload. A full disk must leave the
+      // app open so the user can retry or explicitly discard the local copy.
+      const unsubscribe = this.recorder.onChange(() => {
+        if (this.recorder.state.kind === "finishing") return;
+        unsubscribe();
+        this.requestQuit();
+      });
+      this.recorder.stop();
+      return;
+    }
+    app.quit();
+  }
+
+  async shutdown() {
     if (this.quitting) {
       return;
     }
     this.quitting = true;
     globalShortcut.unregisterAll();
-    this.recorder.shutdown();
+    await this.recorder.shutdown();
     this.tray?.destroy();
     this.tray = null;
   }
@@ -194,7 +225,7 @@ export class ScreenlyApp {
       case "openShareURL":
         return openExternalURL(command.url);
       case "quit":
-        return app.quit();
+        return this.requestQuit();
       case "closeWindow":
         return sender?.close();
       case "pauseOrResume":
@@ -208,22 +239,35 @@ export class ScreenlyApp {
       case "retryUpload":
         return this.recorder.retryUpload();
       case "login":
-        return this.account.login(String(command.username), String(command.password));
+        await this.account.login(String(command.username), String(command.password));
+        if (this.settings.hasCompletedOnboarding && this.settings.isAuthenticated) {
+          void this.recorder.resumePendingUploads();
+        }
+        return;
       case "signOut":
-        return this.account.signOut();
+        await this.account.signOut();
+        return this.recorder.resumePendingUploads();
       case "switchWorkspace":
-        return this.account.switchWorkspace(String(command.workspaceID));
+        await this.account.switchWorkspace(String(command.workspaceID));
+        void this.recorder.resumePendingUploads();
+        return;
       case "useManualConfiguration":
-        return this.account.useManualConfiguration(
+        this.account.useManualConfiguration(
           String(command.serverURL),
           String(command.apiToken),
         );
+        if (this.settings.hasCompletedOnboarding) void this.recorder.resumePendingUploads();
+        return;
       case "getManualConfiguration":
         return {
           serverURL: this.settings.serverURL,
           apiToken: this.settings.hasStoredSession ? "" : this.settings.apiToken,
         };
       case "updatePreferences":
+        if (command.changes?.serverURL !== undefined &&
+            (this.settings.isServerConfigured || !canChangeAuthentication(this.recorder.state))) {
+          throw new Error("Sign out before changing servers.");
+        }
         return this.settings.update(command.changes ?? {});
       case "completeOnboarding":
         return this.completeOnboarding();
@@ -244,11 +288,20 @@ export class ScreenlyApp {
           this.region.submit(command.rect);
         }
         return;
+      default: {
+        const unexpected: never = command;
+        throw new Error(`Unsupported command: ${typeof unexpected}`);
+      }
     }
   }
 
   private requestRecording() {
-    if (isActiveState(this.recorder.state)) {
+    const state = this.recorder.state;
+    if (isActiveState(state) || state.kind === "preparing" || this.account.isAuthenticating) {
+      return;
+    }
+    if (state.kind === "uploading" || (state.kind === "failed" && state.canRetry)) {
+      this.showControlCenter();
       return;
     }
     if (!this.settings.isServerConfigured) {
@@ -342,7 +395,8 @@ export class ScreenlyApp {
       requestedSize: { width: number; height: number },
     ): CaptureStartConfig => ({
       sourceId,
-      requestedSize,
+      requestedSize: settings.efficientCapture ? fitForH264(requestedSize, 1920) : requestedSize,
+      efficientCapture: settings.efficientCapture,
       crop: null,
       systemAudio: settings.capturesSystemAudio,
       microphone: settings.capturesMicrophone
@@ -542,7 +596,7 @@ export class ScreenlyApp {
 
   private toggleControlCenter(bounds: Electron.Rectangle) {
     if (this.controlWindow?.isVisible()) {
-      this.controlWindow.hide();
+      this.controlWindow.close();
     } else {
       this.showControlCenter(bounds);
     }
@@ -569,15 +623,12 @@ export class ScreenlyApp {
     if (popover) {
       window.on("blur", () => {
         if (!window.webContents.isDevToolsOpened()) {
-          window.hide();
+          window.close();
         }
       });
     }
-    window.on("close", (event) => {
-      if (!this.quitting) {
-        event.preventDefault();
-        window.hide();
-      }
+    window.on("closed", () => {
+      if (this.controlWindow === window) this.controlWindow = null;
     });
     this.controlWindow = window;
     return window;
@@ -594,7 +645,7 @@ export class ScreenlyApp {
   }
 
   private showSetup() {
-    this.controlWindow?.hide();
+    this.controlWindow?.close();
     if (this.setupWindow && !this.setupWindow.isDestroyed()) {
       this.setupWindow.show();
       this.setupWindow.focus();
@@ -620,7 +671,7 @@ export class ScreenlyApp {
   }
 
   private showSettings() {
-    this.controlWindow?.hide();
+    this.controlWindow?.close();
     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
       this.settingsWindow.show();
       this.settingsWindow.focus();
@@ -681,6 +732,7 @@ export class ScreenlyApp {
         recorderName: settings.recorderName,
         capturesSystemAudio: settings.capturesSystemAudio,
         capturesMicrophone: settings.capturesMicrophone,
+        efficientCapture: settings.efficientCapture,
         showsWebcam: settings.showsWebcam,
         microphoneDeviceID: settings.microphoneDeviceID,
         cameraDeviceID: settings.cameraDeviceID,
@@ -774,12 +826,4 @@ function deviceName() {
   const platformName = process.platform === "win32" ? "Windows" : "Linux";
   const name = hostname().trim() || `${platformName} recorder`;
   return name.slice(0, 120);
-}
-
-function defaultRecorderName() {
-  try {
-    return userInfo().username || "Screenly recorder";
-  } catch {
-    return "Screenly recorder";
-  }
 }

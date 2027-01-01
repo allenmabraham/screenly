@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UniformTypeIdentifiers
 
@@ -5,17 +6,26 @@ struct ScreenlyAPIClient: Sendable {
     let baseURL: URL
     let token: String
     let workspaceID: String?
+    let accountKey: String
     private let session: URLSession
 
     init(
         baseURL: URL,
         token: String,
         workspaceID: String? = nil,
+        userID: String? = nil,
         session: URLSession = .shared
     ) {
         self.baseURL = baseURL
         self.token = token
         self.workspaceID = workspaceID
+        if let userID, !userID.isEmpty {
+            accountKey = "user:\(userID)"
+        } else {
+            // Manual recorder tokens have no user or workspace identity.
+            let digest = SHA256.hash(data: Data(token.utf8))
+            accountKey = "manual:\(Data(digest).base64EncodedString())"
+        }
         self.session = session
     }
 
@@ -26,7 +36,7 @@ struct ScreenlyAPIClient: Sendable {
         let values = try fileURL.resourceValues(
             forKeys: [.fileSizeKey, .contentTypeKey]
         )
-        guard let fileSize = values.fileSize else {
+        guard let fileSize = values.fileSize, fileSize > 0 else {
             throw UploadError.cannotReadRecording
         }
 
@@ -62,12 +72,16 @@ struct ScreenlyAPIClient: Sendable {
         videoID: UUID,
         parts: [CompletedUploadPart]
     ) async throws {
-        let _: CompleteUploadResponse = try await send(
+        let response: CompleteUploadResponse = try await send(
             path: "api/uploads/\(videoID.uuidString)/complete",
             method: "POST",
             body: CompleteUploadRequest(parts: parts),
             response: CompleteUploadResponse.self
         )
+        guard response.videoID == videoID,
+              ["processing", "ready"].contains(response.status) else {
+            throw UploadError.invalidResponse
+        }
     }
 
     func discard(videoID: UUID) async throws {
@@ -190,6 +204,7 @@ private struct APIErrorBody: Decodable {
 }
 
 enum UploadError: LocalizedError {
+    case differentAccount
     case cannotReadRecording
     case invalidPartResponse
     case invalidResponse
@@ -197,6 +212,8 @@ enum UploadError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .differentAccount:
+            "Sign in to the original account and workspace to resume this recording."
         case .cannotReadRecording:
             "The recording file could not be read."
         case .invalidPartResponse:

@@ -11,10 +11,12 @@ services:
       APP_URL: ${APP_URL:-http://localhost:3000}
       DATABASE_URL: postgresql://screenly:screenly-local-postgres-password@postgres:5432/screenly
       PROCESSOR_MODE: ${PROCESSOR_MODE:-manual}
+      MAX_RECORDING_BYTES: ${MAX_RECORDING_BYTES:-1073741824}
       STORAGE_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-screenly}
       STORAGE_BACKEND: s3
       STORAGE_BUCKET: ${STORAGE_BUCKET:-screenly}
       STORAGE_ENDPOINT: http://minio:9000
+      STORAGE_UPLOAD_ENDPOINT: ${STORAGE_UPLOAD_ENDPOINT:-http://localhost:9000}
       STORAGE_FORCE_PATH_STYLE: "true"
       STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
       STORAGE_SECRET_ACCESS_KEY: ${STORAGE_SECRET_ACCESS_KEY:-screenly-local-development-secret}
@@ -98,7 +100,10 @@ services:
     environment:
       APP_URL: ${APP_URL:-http://localhost:3000}
       DATABASE_URL: postgresql://screenly:screenly-local-postgres-password@postgres:5432/screenly
-      HLS_THRESHOLD_SECONDS: ${HLS_THRESHOLD_SECONDS:-1200}
+      HLS_THRESHOLD_SECONDS: ${HLS_THRESHOLD_SECONDS:-0}
+      MAX_RECORDING_BYTES: ${MAX_RECORDING_BYTES:-1073741824}
+      FFMPEG_THREADS: ${FFMPEG_THREADS:-2}
+      FFMPEG_TIMEOUT_SECONDS: ${FFMPEG_TIMEOUT_SECONDS:-1800}
       STORAGE_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-screenly}
       STORAGE_BACKEND: s3
       STORAGE_BUCKET: ${STORAGE_BUCKET:-screenly}

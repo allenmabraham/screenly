@@ -1,7 +1,9 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { videos, videoViews } from "@/db/schema";
+import { validRecordingSlug } from "@/features/videos/access";
+import { visibleRecording } from "@/features/videos/video-service";
 import { apiErrorResponse } from "@/lib/api";
 import { getClientAddress, getViewLimiter } from "@/lib/rate-limit";
 import { getRequestAuth } from "@/lib/session";
@@ -19,6 +21,12 @@ export async function POST(
       return Response.json({ viewCount: 1 });
     }
 
+    if (!validRecordingSlug(slug)) return notFoundResponse();
+    const authentication = await getRequestAuth(request);
+    const watchable = and(
+      visibleRecording(slug, authentication?.user.id),
+      eq(videos.status, "ready"),
+    );
     const viewLimiter = getViewLimiter();
     const viewKey = `view:${getClientAddress(request)}:${slug}`;
     if (!viewLimiter.check(viewKey).allowed) {
@@ -27,7 +35,7 @@ export async function POST(
       const [current] = await getDb()
         .select({ viewCount: videos.viewCount })
         .from(videos)
-        .where(eq(videos.slug, slug))
+        .where(watchable)
         .limit(1);
       return current
         ? Response.json({ viewCount: current.viewCount, throttled: true })
@@ -41,15 +49,18 @@ export async function POST(
         viewCount: sql`${videos.viewCount} + 1`,
         updatedAt: new Date(),
       })
-      .where(eq(videos.slug, slug))
-      .returning({ id: videos.id, viewCount: videos.viewCount });
+      .where(watchable)
+      .returning({
+        id: videos.id,
+        workspaceId: videos.workspaceId,
+        viewCount: videos.viewCount,
+      });
 
     if (!video) {
       return notFoundResponse();
     }
 
-    const authentication = await getRequestAuth(request);
-    if (authentication) {
+    if (authentication?.workspace.id === video.workspaceId) {
       const now = new Date();
       await getDb()
         .insert(videoViews)

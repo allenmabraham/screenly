@@ -1,19 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 
 import type { Rect } from "../core/capture-geometry";
+import { matchesDestination } from "../core/checkpoint-store";
 import { CancellationError, type FetchLike, sleep } from "../core/http";
 import type { MultipartUploader, UploadReceipt } from "../core/multipart-uploader";
 import {
   type RecordingState,
+  canChangeAuthentication,
+  isCapturingState,
   isTerminalState,
 } from "../core/recording-state";
 import { isAllowedServerURL } from "../core/server-url";
 import type { RecorderSettings } from "../core/settings";
-import { UploadAPIClient } from "../core/upload-api";
+import { UploadAPIClient, UUID_PATTERN } from "../core/upload-api";
 import type { CaptureEvent, CaptureStartConfig } from "../shared/ipc";
-import { CaptureHost, removeFile } from "./capture-host";
+import type { CaptureEventHandler, CaptureHost } from "./capture-host";
 
 export type RecordingPlan = {
   requires: { microphone: boolean; camera: boolean };
@@ -22,6 +25,8 @@ export type RecordingPlan = {
 };
 
 export type RecordingHooks = {
+  createCapture: (onEvent: CaptureEventHandler) => Pick<CaptureHost,
+    "prepare" | "start" | "pause" | "resume" | "stop" | "dispose" | "updateWebcamFrame">;
   onShareLink: (receipt: UploadReceipt, opensSharePage: boolean) => void;
   checkMediaAccess: (requires: RecordingPlan["requires"]) => string | null;
 };
@@ -29,6 +34,9 @@ export type RecordingHooks = {
 type CurrentRecording = {
   filePath: string;
   contentType: string;
+  recorderName: string;
+  client: UploadAPIClient;
+  queued: boolean;
 };
 
 export class RecordingController {
@@ -37,10 +45,13 @@ export class RecordingController {
   private resumedAt: number | null = null;
   private ticker: NodeJS.Timeout | null = null;
   private current: CurrentRecording | null = null;
+  private failures: { recording: CurrentRecording; message: string }[] = [];
   private startAbort: AbortController | null = null;
   private uploadAbort: AbortController | null = null;
-  private finishing: Promise<void> | null = null;
-  private readonly capture: CaptureHost;
+  private work: Promise<void> = Promise.resolve();
+  private closed = false;
+  private restoreVersion = 0;
+  private readonly capture: ReturnType<RecordingHooks["createCapture"]>;
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -50,7 +61,7 @@ export class RecordingController {
     private readonly recordingsDirectory: string,
     private readonly hooks: RecordingHooks,
   ) {
-    this.capture = new CaptureHost((event) => this.handleCaptureEvent(event));
+    this.capture = hooks.createCapture((event) => this.handleCaptureEvent(event));
   }
 
   get state() {
@@ -69,10 +80,11 @@ export class RecordingController {
 
   start(plan: RecordingPlan) {
     const state = this.stateValue;
-    if (state.kind !== "idle" && !isTerminalState(state)) {
+    if (this.closed || this.failures.length || (state.kind !== "idle" && !isTerminalState(state))) {
       return;
     }
-    if (!this.makeClient()) {
+    const client = this.makeClient();
+    if (!client) {
       this.setState({
         kind: "failed",
         message: "Sign in or add a server and recorder token in Settings.",
@@ -85,10 +97,10 @@ export class RecordingController {
       return;
     }
 
-    this.uploadAbort?.abort();
+    this.restoreVersion++;
     const abort = new AbortController();
     this.startAbort = abort;
-    void this.runStart(plan, abort.signal);
+    this.work = this.runStart(plan, client, abort.signal);
   }
 
   pauseOrResume() {
@@ -109,46 +121,50 @@ export class RecordingController {
     }
     this.stopClock();
     this.setState({ kind: "finishing" });
-    this.finishing = (async () => {
+    const current = this.current;
+    this.work = (async () => {
       try {
         await this.capture.stop();
       } catch (error) {
-        this.fail(error);
+        await this.cancelCapture(error);
         return;
-      } finally {
-        this.finishing = null;
       }
-      if (this.current && this.stateValue.kind === "finishing") {
-        this.beginUpload(this.current, true);
+      this.current = null;
+      if (current) {
+        await this.runUploads([current], true);
       }
     })();
   }
 
   discard() {
-    const client = this.makeClient();
-    const current = this.current;
-    const pendingFinish = this.finishing;
-    this.startAbort?.abort();
-    this.uploadAbort?.abort();
-    this.stopClock();
-    this.current = null;
-
-    void (async () => {
-      await pendingFinish?.catch(() => undefined);
-      await this.capture.dispose();
-      if (current) {
-        if (client) {
-          await this.uploader.discard(client, current.filePath);
-        }
-        await removeFile(current.filePath);
+    const state = this.stateValue;
+    if (this.closed) {
+      return Promise.resolve();
+    }
+    if (state.kind === "failed" && state.canRetry) {
+      const failure = this.failures[0];
+      if (failure) {
+        this.restoreVersion++;
+        this.setState({ kind: "finishing" });
+        this.work = (async () => {
+          const { client, filePath } = failure.recording;
+          try {
+            await this.uploader.discard(client, filePath, true);
+            this.failures.shift();
+          } catch (error) {
+            failure.message = messageFor(error);
+          }
+          this.showResult();
+        })();
       }
-      this.elapsedMs = 0;
-      this.setState({ kind: "idle" });
-    })();
+    } else if (isCapturingState(state) || state.kind === "preparing" || state.kind === "countdown") {
+      this.work = this.cancelCapture();
+    }
+    return this.work;
   }
 
   reset() {
-    if (!isTerminalState(this.stateValue)) {
+    if (this.failures.length || !isTerminalState(this.stateValue)) {
       return;
     }
     this.elapsedMs = 0;
@@ -156,10 +172,15 @@ export class RecordingController {
   }
 
   retryUpload() {
-    if (this.stateValue.kind !== "failed" || !this.current) {
+    if (this.closed || this.stateValue.kind !== "failed" || !this.stateValue.canRetry) {
       return;
     }
-    this.beginUpload(this.current, false);
+    const failure = this.failures.shift();
+    if (failure) {
+      this.restoreVersion++;
+      this.setState({ kind: "finishing" });
+      this.work = this.runUploads([failure.recording], false);
+    }
   }
 
   updateWebcamFrame(frame: Rect) {
@@ -167,36 +188,70 @@ export class RecordingController {
   }
 
   async resumePendingUploads() {
+    if (this.closed || !canChangeAuthentication(this.stateValue)) {
+      return;
+    }
+    const version = ++this.restoreVersion;
     const client = this.makeClient();
-    if (!client || this.stateValue.kind !== "idle") {
+    if (this.failures.length) {
+      this.failures = [];
+      this.setState({ kind: "idle" });
+    }
+    if (!client) {
       return;
     }
-    const [checkpoint] = await this.uploader.pendingFiles(client);
-    if (!checkpoint || this.stateValue.kind !== "idle") {
-      return;
+    try {
+      const pending = await this.uploader.pendingFiles(client);
+      if (version !== this.restoreVersion || this.closed || !this.isCurrentClient(client)) {
+        return;
+      }
+      const recordings = pending
+        .filter(({ filePath }) => {
+          const { dir, name, ext } = path.parse(filePath);
+          return dir === this.recordingsDirectory && UUID_PATTERN.test(name) &&
+            (ext === ".mp4" || ext === ".webm");
+        })
+        .map(({ filePath, contentType, recorderName }) => ({
+          client, filePath, contentType, recorderName, queued: true,
+        }));
+      if (recordings.length) {
+        this.setState({ kind: "uploading", progress: 0 });
+        this.work = this.runUploads(recordings, false);
+        await this.work;
+      }
+    } catch (error) {
+      if (!this.closed && version === this.restoreVersion) {
+        this.setState({ kind: "failed", message: messageFor(error) });
+      }
     }
-    this.current = {
-      filePath: checkpoint.filePath,
-      contentType: checkpoint.contentType,
-    };
-    this.beginUpload(this.current, false);
   }
 
   /** Stops background work at quit; pending uploads resume on next launch. */
-  shutdown() {
-    this.startAbort?.abort();
+  async shutdown() {
+    this.closed = true;
     this.uploadAbort?.abort();
     this.stopClock();
+    if (this.startAbort || isCapturingState(this.stateValue)) {
+      this.work = this.cancelCapture();
+    }
+    await this.work;
   }
 
-  private async runStart(plan: RecordingPlan, signal: AbortSignal) {
+  private async runStart(plan: RecordingPlan, client: UploadAPIClient, signal: AbortSignal) {
     let filePath: string | null = null;
     try {
       this.setState({ kind: "preparing" });
-      const config = await plan.prepareConfig();
+      // The OS picker can stay open indefinitely, even after quit or discard.
+      const config = await Promise.race([
+        plan.prepareConfig(),
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new CancellationError()), { once: true });
+        }),
+      ]);
       throwIfAborted(signal);
 
-      await mkdir(this.recordingsDirectory, { recursive: true });
+      await mkdir(this.recordingsDirectory, { recursive: true, mode: 0o700 });
+      throwIfAborted(signal);
       const prepared = await this.capture.prepare(
         config,
         path.join(this.recordingsDirectory, randomUUID()),
@@ -211,27 +266,23 @@ export class RecordingController {
 
       await this.capture.start();
       throwIfAborted(signal);
-      this.current = { filePath, contentType: prepared.format.contentType };
+      this.current = {
+        filePath, contentType: prepared.format.contentType,
+        client, recorderName: this.settings.recorderName, queued: false,
+      };
       this.elapsedMs = 0;
       this.startClock();
       this.setState({ kind: "recording" });
     } catch (error) {
-      if (signal.aborted || error instanceof CancellationError) {
-        await this.capture.dispose();
-        if (filePath) {
-          await removeFile(filePath);
-        }
-        if (!this.current) {
-          this.setState({ kind: "idle" });
-        }
-        return;
-      }
       await this.capture.dispose();
       if (filePath) {
-        await removeFile(filePath);
+        await rm(filePath, { force: true }).catch(() => undefined);
       }
-      this.current = null;
-      this.setState({ kind: "failed", message: messageFor(error) });
+      if (!signal.aborted) {
+        this.setState(error instanceof CancellationError
+          ? { kind: "idle" }
+          : { kind: "failed", message: messageFor(error) });
+      }
     } finally {
       if (this.startAbort?.signal === signal) {
         this.startAbort = null;
@@ -239,26 +290,28 @@ export class RecordingController {
     }
   }
 
-  private beginUpload(recording: CurrentRecording, opensSharePage: boolean) {
-    const client = this.makeClient();
-    if (!client) {
-      this.setState({ kind: "failed", message: "The upload server is not configured." });
-      return;
-    }
-
-    this.uploadAbort?.abort();
+  private async runUploads(recordings: CurrentRecording[], opensSharePage: boolean) {
     const abort = new AbortController();
     this.uploadAbort = abort;
-    this.setState({ kind: "uploading", progress: 0 });
-
-    void (async () => {
-      const { filePath } = recording;
+    let lastReceipt: UploadReceipt | undefined;
+    for (const recording of recordings) {
+      const { client, filePath, recorderName, contentType } = recording;
+      if (this.closed && recording.queued) {
+        break;
+      }
       try {
-        const receipt = await this.uploader.upload(client, {
-          filePath,
-          contentType: recording.contentType,
-          recorderName: this.settings.recorderName,
+        lastReceipt = await this.uploader.upload(client, {
+          filePath, contentType, recorderName,
+          removeOnSuccess: true,
           signal: abort.signal,
+          onQueued: () => {
+            recording.queued = true;
+            if (this.closed || !this.isCurrentClient(client)) {
+              abort.abort();
+              return;
+            }
+            this.setState({ kind: "uploading", progress: 0 });
+          },
           onInitiated: (value) => {
             if (!abort.signal.aborted) {
               this.hooks.onShareLink(value, opensSharePage);
@@ -266,26 +319,34 @@ export class RecordingController {
           },
           onProgress: (progress) => {
             if (!abort.signal.aborted) {
-              this.setState({ kind: "uploading", progress });
+              this.setState({ kind: "uploading", progress, linkCopied: true });
             }
           },
         });
-        await removeFile(filePath);
-        if (this.current?.filePath === filePath) {
-          this.current = null;
-        }
-        this.setState({ kind: "uploaded", shareURL: receipt.shareURL });
       } catch (error) {
-        if (abort.signal.aborted || error instanceof CancellationError) {
-          return;
+        if (abort.signal.aborted) {
+          break;
         }
-        this.setState({ kind: "failed", message: messageFor(error) });
-      } finally {
-        if (this.uploadAbort === abort) {
-          this.uploadAbort = null;
-        }
+        this.failures.push({ recording, message: messageFor(error) });
       }
-    })();
+    }
+    this.uploadAbort = null;
+    if (!this.closed) {
+      this.showResult(lastReceipt);
+    }
+  }
+
+  private showResult(receipt?: UploadReceipt) {
+    this.elapsedMs = 0;
+    const failure = this.failures[0];
+    if (failure) {
+      this.setState({
+        kind: "failed", message: failure.message, canRetry: true,
+        unqueued: !failure.recording.queued, failedCount: this.failures.length,
+      });
+    } else {
+      this.setState(receipt ? { kind: "uploaded", shareURL: receipt.shareURL } : { kind: "idle" });
+    }
   }
 
   private handleCaptureEvent(event: CaptureEvent) {
@@ -295,36 +356,53 @@ export class RecordingController {
       }
       return;
     }
-    if (
-      this.stateValue.kind === "recording" ||
-      this.stateValue.kind === "paused" ||
-      this.stateValue.kind === "countdown" ||
-      this.stateValue.kind === "preparing"
-    ) {
-      this.fail(new Error(event.message));
-    }
+    this.fail(new Error(event.message));
   }
 
   private fail(error: unknown) {
+    if (isCapturingState(this.stateValue) || this.stateValue.kind === "countdown" ||
+      this.stateValue.kind === "preparing") {
+      this.work = this.cancelCapture(error);
+    }
+  }
+
+  private async cancelCapture(error?: unknown) {
+    const starting = this.startAbort ? this.work : null;
+    this.setState({ kind: "finishing" });
     this.stopClock();
     this.startAbort?.abort();
     const current = this.current;
     this.current = null;
-    void this.capture.dispose().then(async () => {
+    try {
+      await this.capture.dispose();
+      await starting;
       if (current) {
-        await removeFile(current.filePath);
+        await rm(current.filePath, { force: true });
       }
-    });
-    this.setState({ kind: "failed", message: messageFor(error) });
+    } catch (cleanupError) {
+      error ??= cleanupError;
+    }
+    this.elapsedMs = 0;
+    this.setState(error ? { kind: "failed", message: messageFor(error) } : { kind: "idle" });
+  }
+
+  private isCurrentClient(client: UploadAPIClient) {
+    const active = this.makeClient();
+    return active && matchesDestination({
+      serverURL: client.baseURL, workspaceID: client.workspaceID, accountKey: client.accountKey,
+    }, active);
   }
 
   private makeClient() {
-    const { serverURL, apiToken, activeWorkspaceID } = this.settings;
-    if (!isAllowedServerURL(serverURL) || !apiToken) {
+    const { serverURL, apiToken, activeWorkspaceID, hasStoredSession, isAuthenticated } = this.settings;
+    if (!isAllowedServerURL(serverURL) || !apiToken || (hasStoredSession && !isAuthenticated)) {
       return null;
     }
     return new UploadAPIClient(
-      { baseURL: serverURL, token: apiToken, workspaceID: activeWorkspaceID },
+      {
+        baseURL: serverURL, token: apiToken, workspaceID: activeWorkspaceID,
+        accountID: isAuthenticated ? this.settings.userID ?? undefined : undefined,
+      },
       this.fetchImpl,
     );
   }

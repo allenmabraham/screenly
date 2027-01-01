@@ -20,6 +20,9 @@ type Session = {
   recorder: MediaRecorder;
   compositor: Compositor | null;
   chunkQueue: Promise<void>;
+  pendingBytes: number;
+  pendingChunks: number;
+  writeError: Error | null;
   stopped: Promise<void>;
   cancelled: boolean;
 };
@@ -44,15 +47,18 @@ async function handle(command: CaptureCommand): Promise<unknown> {
     case "prepare":
       return prepare(command.config);
     case "start":
+      requireSession().compositor?.resume();
       requireSession().recorder.start(1_000);
       return null;
     case "pause":
       if (requireSession().recorder.state === "recording") {
         requireSession().recorder.pause();
+        requireSession().compositor?.pause();
       }
       return null;
     case "resume":
       if (requireSession().recorder.state === "paused") {
+        requireSession().compositor?.resume();
         requireSession().recorder.resume();
       }
       return null;
@@ -64,6 +70,10 @@ async function handle(command: CaptureCommand): Promise<unknown> {
     case "webcamFrame":
       session?.compositor?.setWebcamFrame(command.frame);
       return null;
+    default: {
+      const unexpected: never = command;
+      throw new Error(`Unsupported capture command: ${typeof unexpected}`);
+    }
   }
 }
 
@@ -77,6 +87,8 @@ function requireSession() {
 async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
   cancel();
   const streams: MediaStream[] = [];
+  let compositor: Compositor | null = null;
+  let context: AudioContext | null = null;
   const release = () => {
     for (const stream of streams) {
       stream.getTracks().forEach((track) => track.stop());
@@ -97,7 +109,10 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
     }
 
     const audioSources: MediaStream[] = [];
-    if (config.systemAudio && screen.getAudioTracks().length > 0) {
+    if (config.systemAudio) {
+      if (!screen.getAudioTracks().length) {
+        throw new Error("No system audio track was provided. Check audio access or turn off System audio.");
+      }
       audioSources.push(new MediaStream(screen.getAudioTracks()));
     }
     if (config.microphone) {
@@ -108,12 +123,11 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
 
     let camera: MediaStream | null = null;
     if (config.camera?.composite) {
-      camera = await openCamera(config.camera.deviceId);
+      camera = await openCamera(config.camera.deviceId, config.efficientCapture);
       streams.push(camera);
     }
 
     let videoTrack: MediaStreamTrack = screenTrack;
-    let compositor: Compositor | null = null;
     let size = trackSize(screenTrack, config.requestedSize);
     if (config.crop || camera) {
       compositor = await Compositor.create(screenTrack, camera, config);
@@ -122,10 +136,12 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
     }
 
     const { track: audioTrack, context: audioContext } = mixAudio(audioSources);
+    context = audioContext;
+    videoTrack.contentHint = "detail";
     const output = new MediaStream([videoTrack, ...(audioTrack ? [audioTrack] : [])]);
     const recorder = new MediaRecorder(output, {
       mimeType: format.mimeType,
-      videoBitsPerSecond: videoBitrate(size),
+      videoBitsPerSecond: videoBitrate(size) * (config.efficientCapture ? 0.6 : 1),
       audioBitsPerSecond: 160_000,
     });
 
@@ -135,6 +151,9 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
       recorder,
       compositor,
       chunkQueue: Promise.resolve(),
+      pendingBytes: 0,
+      pendingChunks: 0,
+      writeError: null,
       stopped: Promise.resolve(),
       cancelled: false,
     };
@@ -142,13 +161,30 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
       recorder.addEventListener("stop", () => resolve(), { once: true });
     });
     recorder.addEventListener("dataavailable", (event) => {
-      if (next.cancelled || event.data.size === 0) {
+      if (next.cancelled || next.writeError || event.data.size === 0) {
         return;
       }
       const data = event.data;
+      // The IPC writer only sees one chunk at a time. Bound the Blobs held by
+      // this renderer as well, otherwise a slow disk can exhaust its memory.
+      if (next.pendingBytes + data.size > 32 * 1024 ** 2 || next.pendingChunks >= 16) {
+        next.writeError = new Error("Recording stopped because the disk could not keep up.");
+        bridge.emit({ type: "error", message: next.writeError.message });
+        return;
+      }
+      next.pendingBytes += data.size;
+      next.pendingChunks++;
       next.chunkQueue = next.chunkQueue.then(async () => {
-        if (!next.cancelled) {
-          await bridge.writeChunk(await data.arrayBuffer());
+        try {
+          if (!next.cancelled && !next.writeError) {
+            await bridge.writeChunk(await data.arrayBuffer());
+          }
+        } catch {
+          next.writeError = new Error("The recording could not be saved.");
+          if (!next.cancelled) bridge.emit({ type: "error", message: next.writeError.message });
+        } finally {
+          next.pendingBytes -= data.size;
+          next.pendingChunks--;
         }
       });
     });
@@ -165,6 +201,8 @@ async function prepare(config: CaptureStartConfig): Promise<CapturePrepared> {
     session = next;
     return { format, size };
   } catch (error) {
+    compositor?.stop();
+    void context?.close().catch(() => undefined);
     release();
     throw error;
   }
@@ -179,6 +217,7 @@ async function stop() {
   await current.chunkQueue;
   teardown(current);
   session = null;
+  if (current.writeError) throw current.writeError;
   return null;
 }
 
@@ -210,7 +249,7 @@ async function openScreen(config: CaptureStartConfig) {
       chromeMediaSourceId: config.sourceId,
       maxWidth: config.requestedSize.width,
       maxHeight: config.requestedSize.height,
-      maxFrameRate: FRAME_RATE,
+      maxFrameRate: config.efficientCapture ? 15 : FRAME_RATE,
     },
   } as MediaTrackConstraints;
 
@@ -254,11 +293,11 @@ async function openMicrophone(deviceId: string | null) {
   return getUserMedia({ audio, video: false }, "microphone");
 }
 
-async function openCamera(deviceId: string | null) {
+async function openCamera(deviceId: string | null, efficient = false) {
   const video: MediaTrackConstraints = {
     width: { ideal: 1280 },
     height: { ideal: 720 },
-    frameRate: { ideal: FRAME_RATE },
+    frameRate: { ideal: efficient ? 15 : FRAME_RATE },
   };
   if (deviceId) {
     try {
@@ -342,7 +381,8 @@ class Compositor {
   readonly track: MediaStreamTrack;
   readonly size: Size;
   private readonly context: CanvasRenderingContext2D;
-  private readonly timer: number;
+  private timer: number | undefined;
+  private readonly frameRate: number;
   private webcamFrame: Rect;
 
   private constructor(
@@ -359,14 +399,13 @@ class Compositor {
     this.context = context;
     this.size = { width: canvas.width, height: canvas.height };
     this.webcamFrame = config.webcamFrame;
-    const stream = canvas.captureStream(FRAME_RATE);
+    this.frameRate = config.efficientCapture ? 15 : FRAME_RATE;
+    const stream = canvas.captureStream(this.frameRate);
     const track = stream.getVideoTracks()[0];
     if (!track) {
       throw new Error("The recording compositor could not be created.");
     }
     this.track = track;
-    this.draw();
-    this.timer = window.setInterval(() => this.draw(), 1_000 / FRAME_RATE);
   }
 
   static async create(
@@ -391,8 +430,19 @@ class Compositor {
     this.webcamFrame = frame;
   }
 
-  stop() {
+  pause() {
     window.clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  resume() {
+    if (this.timer !== undefined) return;
+    this.draw();
+    this.timer = window.setInterval(() => this.draw(), 1_000 / this.frameRate);
+  }
+
+  stop() {
+    this.pause();
     this.track.stop();
     this.screenVideo.srcObject = null;
     if (this.cameraVideo) {

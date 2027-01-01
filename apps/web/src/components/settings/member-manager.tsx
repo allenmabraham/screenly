@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
+import { useState, useTransition, type FormEvent } from "react";
 
 import { Avatar } from "@/components/ui/avatar";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
@@ -8,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
 import { AlertTriangleIcon, UsersIcon } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
+import { canRemoveMember } from "@/features/auth/member-policy";
 import { formatDate, formatRelativeTime } from "@/lib/format";
 
 type Role = "owner" | "admin" | "member";
@@ -48,16 +50,43 @@ export function MemberManager({
   members,
   invitations,
   currentRole,
+  workspaceId,
 }: {
   members: Member[];
   invitations: Invitation[];
   currentRole: "owner" | "admin";
+  workspaceId: string;
 }) {
+  const router = useRouter();
   const toast = useToast();
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [removing, startRemoval] = useTransition();
   const [invitationRows, setInvitationRows] = useState(invitations);
   const [inviteUrl, setInviteUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  function removeMember(member: Member) {
+    startRemoval(async () => {
+      try {
+        const response = await fetch(
+          `/api/library/members/${member.userId}?workspaceId=${workspaceId}`,
+          { method: "DELETE" },
+        );
+        if (!response.ok) {
+          const result = (await response.json()) as { error?: { message?: string } };
+          toast(result.error?.message ?? "Could not remove this member.", "error");
+          return;
+        }
+        toast(`${member.username} removed from this workspace.`, "success");
+        router.refresh();
+      } catch {
+        toast("Could not remove this member. Check your connection.", "error");
+      } finally {
+        setConfirming(null);
+      }
+    });
+  }
 
   async function invite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -251,10 +280,50 @@ export function MemberManager({
                   <div className="list-row__meta">
                     {member.email} · joined {formatDate(member.joinedAt)}
                   </div>
+                  {confirming === member.userId ? (
+                    <p className="list-row__meta" role="alert">
+                      Remove {member.username} from this workspace and revoke
+                      their recorder tokens and pending invitations? Existing
+                      recordings will stay here.
+                    </p>
+                  ) : null}
                 </div>
               </div>
               <div className="list-row__actions">
                 <Badge tone={ROLE_TONE[member.role]}>{member.role}</Badge>
+                {canRemoveMember(currentRole, member.role) ? (
+                  confirming === member.userId ? (
+                    <>
+                      <Button
+                        autoFocus
+                        disabled={removing}
+                        onClick={() => setConfirming(null)}
+                        size="sm"
+                        variant="ghost"
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        disabled={removing}
+                        onClick={() => removeMember(member)}
+                        size="sm"
+                        variant="danger"
+                      >
+                        {removing ? "Removing…" : "Confirm removal"}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      aria-label={`Remove ${member.username}`}
+                      disabled={removing}
+                      onClick={() => setConfirming(member.userId)}
+                      size="sm"
+                      variant="quiet-danger"
+                    >
+                      Remove
+                    </Button>
+                  )
+                ) : null}
               </div>
             </li>
           ))}

@@ -39,6 +39,13 @@ test("fresh installs default to the production server and all audio", () => {
   assert.equal(settings.isAuthenticated, false);
 });
 
+test("efficient capture is opt-in and survives a restart", () => {
+  const { settings, preferences } = makeSettings();
+  assert.equal(settings.efficientCapture, false);
+  settings.update({ efficientCapture: true });
+  assert.equal(makeSettings(preferences).settings.efficientCapture, true);
+});
+
 test("an explicitly cleared server URL is not replaced by the default", () => {
   const { settings } = makeSettings(new MemoryPreferences({ serverURL: "" }));
   assert.equal(settings.serverURL, "");
