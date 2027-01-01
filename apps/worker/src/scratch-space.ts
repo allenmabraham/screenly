@@ -17,29 +17,22 @@ export class InsufficientScratchSpaceError extends Error {
   }
 }
 
-/**
- * Lower bound on the scratch space one recording needs: the source download
- * plus headroom for the thumbnail, preview and progress files. Transcoding
- * and HLS packaging can need more, but a recording that fails this check can
- * never be processed, so it is better to fail with a clear message than to be
- * killed by the platform for exceeding memory (Cloud Run's /tmp is RAM).
- */
-export function requiredScratchBytes(sourceSizeBytes: number) {
-  return Math.ceil(
-    sourceSizeBytes + Math.max(MINIMUM_HEADROOM_BYTES, sourceSizeBytes * 0.25),
-  );
+// Check each new file against *current* free space. Existing source/playback
+// files are already charged by statfs. Reserve headroom for muxing and previews.
+export function requiredScratchBytes(nextFileBytes: number) {
+  return Math.ceil(nextFileBytes + Math.max(MINIMUM_HEADROOM_BYTES, nextFileBytes * 0.25));
 }
 
 export function hasSufficientScratchSpace(
   availableBytes: number,
-  sourceSizeBytes: number,
+  nextFileBytes: number,
 ) {
-  return availableBytes >= requiredScratchBytes(sourceSizeBytes);
+  return availableBytes >= requiredScratchBytes(nextFileBytes);
 }
 
 export async function assertScratchSpace(
   directory: string,
-  sourceSizeBytes: number,
+  nextFileBytes: number,
 ) {
   let availableBytes: number;
   try {
@@ -48,20 +41,17 @@ export async function assertScratchSpace(
   } catch {
     // Unknown filesystems (or platforms without statfs) fall through to the
     // existing behaviour rather than blocking processing on a probe failure.
-    return;
+    return Number.POSITIVE_INFINITY;
   }
 
-  if (!Number.isFinite(availableBytes) || availableBytes <= 0) {
-    return;
-  }
-
-  if (!hasSufficientScratchSpace(availableBytes, sourceSizeBytes)) {
+  if (!hasSufficientScratchSpace(availableBytes, nextFileBytes)) {
     throw new InsufficientScratchSpaceError(
-      requiredScratchBytes(sourceSizeBytes),
+      requiredScratchBytes(nextFileBytes),
       availableBytes,
       directory,
     );
   }
+  return availableBytes - MINIMUM_HEADROOM_BYTES;
 }
 
 function formatBytes(bytes: number) {

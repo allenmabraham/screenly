@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 
 type ProbeStream = {
@@ -12,8 +12,35 @@ export type MediaProbe = {
   durationSeconds: number;
   video: ProbeStream;
   audio: ProbeStream[];
-  isWebCompatible: boolean;
+  playback: "source" | "remux" | "encode";
 };
+
+export type MediaLimits = {
+  threads: number;
+  timeoutSeconds: number;
+  signal: AbortSignal;
+};
+
+export function shouldPackageHls(durationSeconds: number, thresholdSeconds: number) {
+  return thresholdSeconds > 0 && durationSeconds >= thresholdSeconds;
+}
+
+export function selectPlayback(
+  video: ProbeStream,
+  audio: ProbeStream[],
+  formatName: string | undefined,
+  majorBrand: string | undefined,
+): MediaProbe["playback"] {
+  if (video.codec_name !== "h264" || video.pix_fmt !== "yuv420p") {
+    return "encode";
+  }
+  // FFprobe reports the same list of format names for MP4 and QuickTime.
+  const mp4 = formatName?.split(",").includes("mp4") &&
+    /^(isom|iso[2-9]|mp4[12]|avc1|M4V )$/.test(majorBrand ?? "");
+  return mp4 && (audio.length === 0 || (audio.length === 1 && audio[0]?.codec_name === "aac"))
+    ? "source"
+    : "remux";
+}
 
 export type MediaProgress = {
   fraction: number;
@@ -23,20 +50,43 @@ export type MediaProgress = {
 
 type MediaProgressCallback = (progress: MediaProgress) => void;
 
-export async function probeMedia(inputPath: string): Promise<MediaProbe> {
-  const output = await run("ffprobe", [
+function inputOptions(limits: MediaLimits) {
+  return [
+    "-protocol_whitelist", "file",
+    "-threads", String(limits.threads),
+    "-max_streams", "16",
+    "-max_pixels", String(16 * 1024 * 1024),
+  ];
+}
+
+function shortTask(limits: MediaLimits) {
+  return { ...limits, timeoutSeconds: Math.min(60, limits.timeoutSeconds) };
+}
+
+export async function probeMedia(inputPath: string, limits: MediaLimits): Promise<MediaProbe> {
+  let output = "";
+  const options = [
     "-v",
     "error",
-    "-show_streams",
-    "-show_format",
+    ...inputOptions(limits),
+  ];
+  await run("ffprobe", [
+    ...options,
+    "-show_entries",
+    "stream=codec_type,codec_name,pix_fmt:format=duration,format_name:format_tags=major_brand",
     "-of",
     "json",
     inputPath,
-  ]);
+  ], shortTask(limits), (line) => {
+    output += line;
+    if (output.length > 64 * 1024) {
+      throw new Error("Media metadata exceeds the probe limit.");
+    }
+  });
 
   const result = JSON.parse(output) as {
     streams?: ProbeStream[];
-    format?: { duration?: string };
+    format?: { duration?: string; format_name?: string; tags?: { major_brand?: string } };
   };
   const streams = result.streams ?? [];
   const video = streams.find((stream) => stream.codec_type === "video");
@@ -48,18 +98,20 @@ export async function probeMedia(inputPath: string): Promise<MediaProbe> {
 
   let durationSeconds = Number(result.format?.duration);
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
-    // Browser MediaRecorder WebM files have no container duration.
-    durationSeconds = lastPacketEndSeconds(
-      await run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "packet=pts_time,duration_time",
-        "-of",
-        "csv=p=0",
-        inputPath,
-      ]),
-    );
+    // Durationless MediaRecorder WebM: reduce packets as they arrive, not
+    // into an in-memory CSV proportional to the recording's frame count.
+    durationSeconds = 0;
+    await run("ffprobe", [
+      ...options,
+      "-show_entries",
+      "packet=pts_time,duration_time",
+      "-of",
+      "csv=p=0",
+      inputPath,
+    ], shortTask(limits), (line) => {
+      const end = lastPacketEndSeconds(line);
+      if (end > durationSeconds) durationSeconds = end;
+    });
   }
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
     throw new Error("The uploaded video has an invalid duration.");
@@ -69,34 +121,18 @@ export async function probeMedia(inputPath: string): Promise<MediaProbe> {
     durationSeconds,
     video,
     audio,
-    isWebCompatible:
-      video.codec_name === "h264" &&
-      video.pix_fmt === "yuv420p" &&
-      audio.length <= 1 &&
-      (audio.length === 0 || audio[0]?.codec_name === "aac"),
+    playback: selectPlayback(video, audio, result.format?.format_name, result.format?.tags?.major_brand),
   };
 }
 
-export async function transcodeToMP4(
-  inputPath: string,
-  outputPath: string,
-  probe: MediaProbe,
-  onProgress?: MediaProgressCallback,
-) {
+export function playbackOptions(probe: MediaProbe) {
   const argumentsList = [
-    "-y",
-    "-i",
-    inputPath,
     "-map",
     "0:v:0",
     "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "22",
-    "-pix_fmt",
-    "yuv420p",
+    ...(probe.playback === "encode"
+      ? ["libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
+      : ["copy"]),
     "-movflags",
     "+faststart",
   ];
@@ -108,9 +144,7 @@ export async function transcodeToMP4(
       "-map",
       "0:a:0",
       "-c:a",
-      "aac",
-      "-b:a",
-      "160k",
+      ...(probe.audio[0]?.codec_name === "aac" ? ["copy"] : ["aac", "-b:a", "160k"]),
     );
   } else {
     const inputs = probe.audio
@@ -128,50 +162,70 @@ export async function transcodeToMP4(
     );
   }
 
-  argumentsList.push(outputPath);
-  await runFfmpeg(argumentsList, probe.durationSeconds, onProgress);
+  return argumentsList;
+}
+
+export async function transcodeToMP4(
+  inputPath: string,
+  outputPath: string,
+  probe: MediaProbe,
+  limits: MediaLimits,
+  maxOutputBytes: number,
+  onProgress?: MediaProgressCallback,
+) {
+  await runFfmpeg([
+    "-i", inputPath, ...playbackOptions(probe), "-fs", String(maxOutputBytes), outputPath,
+  ], probe.durationSeconds, limits, onProgress);
+  // FFmpeg may return success even when -fs stopped the muxer early.
+  if ((await stat(outputPath)).size >= maxOutputBytes) {
+    throw new Error("Playback exceeded the scratch space budget.");
+  }
 }
 
 export async function generateThumbnail(
   inputPath: string,
   outputPath: string,
   durationSeconds: number,
+  limits: MediaLimits,
 ) {
   const seekTime = Math.min(1, Math.max(0, durationSeconds * 0.1));
-  await run("ffmpeg", [
-    "-y",
+  await runFfmpeg([
     "-ss",
     seekTime.toFixed(3),
     "-i",
     inputPath,
+    "-map",
+    "0:v:0",
     "-frames:v",
     "1",
     "-vf",
-    "scale='min(1280,iw)':-2",
+    "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
     "-q:v",
     "3",
     outputPath,
-  ]);
+  ], durationSeconds, shortTask(limits));
 }
 
 export async function generateAnimatedPreview(
   inputPath: string,
   outputPath: string,
   durationSeconds: number,
+  limits: MediaLimits,
   onProgress?: MediaProgressCallback,
 ) {
   const previewDuration = Math.min(6, durationSeconds);
   await runFfmpeg([
-    "-y",
     "-ss",
     Math.min(1, durationSeconds * 0.1).toFixed(3),
     "-t",
     previewDuration.toFixed(3),
     "-i",
     inputPath,
+    "-map",
+    "0:v:0",
     "-an",
     "-vf",
-    "fps=8,scale=480:-2:flags=lanczos",
+    "fps=8,scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",
     "-c:v",
     "libwebp",
     "-quality",
@@ -179,18 +233,18 @@ export async function generateAnimatedPreview(
     "-loop",
     "0",
     outputPath,
-  ], previewDuration, onProgress);
+  ], previewDuration, shortTask(limits), onProgress);
 }
 
 export async function generateHLS(
   inputPath: string,
   outputDirectory: string,
   durationSeconds: number,
+  limits: MediaLimits,
   onProgress?: MediaProgressCallback,
 ) {
   await mkdir(outputDirectory, { recursive: true });
   await runFfmpeg([
-    "-y",
     "-i",
     inputPath,
     "-map",
@@ -210,36 +264,67 @@ export async function generateHLS(
     "-hls_segment_filename",
     path.join(outputDirectory, "segment-%05d.m4s"),
     path.join(outputDirectory, "index.m3u8"),
-  ], durationSeconds, onProgress);
+  ], durationSeconds, limits, onProgress);
 }
 
-async function run(command: string, argumentsList: string[]) {
-  return new Promise<string>((resolve, reject) => {
-    const process = spawn(command, argumentsList, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
+async function run(
+  command: "ffprobe" | "ffmpeg",
+  args: string[],
+  limits: MediaLimits,
+  onLine: (line: string) => void,
+) {
+  limits.signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const child = command === "ffprobe"
+      ? spawn("ffprobe", args, { stdio: ["ignore", "pipe", "pipe"], shell: false })
+      : spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], shell: false });
+    let pending = "";
     let stderr = "";
+    let failure: unknown;
+    const stop = (error: unknown) => {
+      failure ??= error;
+      child.kill("SIGKILL");
+    };
+    const abort = () => stop(limits.signal.reason);
+    limits.signal.addEventListener("abort", abort, { once: true });
+    const timeout = setTimeout(() => {
+      stop(new Error(`${command} timed out after ${limits.timeoutSeconds}s.`));
+    }, limits.timeoutSeconds * 1000);
 
-    process.stdout.setEncoding("utf8");
-    process.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (failure) return;
+      try {
+        const lines = (pending + chunk).split("\n");
+        pending = lines.pop() ?? "";
+        if (pending.length > 64 * 1024) {
+          throw new Error(`${command} emitted an oversized line.`);
+        }
+        for (const line of lines) onLine(line);
+      } catch (error) {
+        stop(error);
+      }
     });
-    process.stderr.setEncoding("utf8");
-    process.stderr.on("data", (chunk: string) => {
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
       stderr = `${stderr}${chunk}`.slice(-64 * 1_024);
     });
-    process.once("error", reject);
-    process.once("exit", (code, signal) => {
-      if (code === 0) {
-        resolve(stdout);
-        return;
+    child.once("error", (error) => { failure ??= error; });
+    // Await close, including after cancellation: stdout must be drained and
+    // the child gone before deleting this attempt's scratch directory.
+    child.once("close", (code, signal) => {
+      clearTimeout(timeout);
+      limits.signal.removeEventListener("abort", abort);
+      if (failure) return reject(failure);
+      if (code !== 0) {
+        return reject(new Error(`${command} failed (${signal ?? code}): ${stderr.trim()}`));
       }
-      reject(
-        new Error(
-          `${command} failed (${signal ?? code ?? "unknown"}): ${stderr.trim()}`,
-        ),
-      );
+      try {
+        if (pending) onLine(pending);
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
     });
   });
 }
@@ -247,6 +332,7 @@ async function run(command: string, argumentsList: string[]) {
 async function runFfmpeg(
   argumentsList: string[],
   durationSeconds: number,
+  limits: MediaLimits,
   onProgress?: MediaProgressCallback,
 ) {
   const outputPath = argumentsList.at(-1);
@@ -254,65 +340,31 @@ async function runFfmpeg(
     throw new Error("ffmpeg requires an output path.");
   }
 
-  const ffmpegArguments = [
+  const threads = String(limits.threads);
+  let record: Record<string, string> = {};
+  await run("ffmpeg", [
+    "-y", "-nostdin", "-v", "error",
+    "-filter_threads", threads,
+    "-filter_complex_threads", threads,
+    ...inputOptions(limits),
     ...argumentsList.slice(0, -1),
+    "-threads", threads,
     "-progress",
     "pipe:1",
     "-nostats",
     outputPath,
-  ];
-
-  return new Promise<void>((resolve, reject) => {
-    const child = spawn("ffmpeg", ffmpegArguments, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdoutBuffer = "";
-    let stderr = "";
-    let progressRecord: Record<string, string> = {};
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdoutBuffer += chunk;
-      let newlineIndex = stdoutBuffer.indexOf("\n");
-      while (newlineIndex >= 0) {
-        const line = stdoutBuffer.slice(0, newlineIndex).trim();
-        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
-        const separatorIndex = line.indexOf("=");
-        if (separatorIndex > 0) {
-          const key = line.slice(0, separatorIndex);
-          progressRecord[key] = line.slice(separatorIndex + 1);
-          if (key === "progress") {
-            const progress = parseFfmpegProgress(
-              progressRecord,
-              durationSeconds,
-            );
-            if (progress) {
-              onProgress?.(progress);
-            }
-            progressRecord = {};
-          }
-        }
-        newlineIndex = stdoutBuffer.indexOf("\n");
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderr = `${stderr}${chunk}`.slice(-64 * 1_024);
-    });
-    child.once("error", reject);
-    child.once("exit", (code, signal) => {
-      if (code === 0) {
-        onProgress?.({ fraction: 1, speed: null, etaSeconds: 0 });
-        resolve();
-        return;
-      }
-      reject(
-        new Error(
-          `ffmpeg failed (${signal ?? code ?? "unknown"}): ${stderr.trim()}`,
-        ),
-      );
-    });
+  ], limits, (line) => {
+    const separator = line.indexOf("=");
+    if (separator < 1) return;
+    const key = line.slice(0, separator);
+    record[key] = line.slice(separator + 1).trim();
+    if (key === "progress") {
+      const progress = parseFfmpegProgress(record, durationSeconds);
+      if (progress) onProgress?.(progress);
+      record = {};
+    }
   });
+  onProgress?.({ fraction: 1, speed: null, etaSeconds: 0 });
 }
 
 /** Parses `ffprobe -show_entries packet=pts_time,duration_time -of csv=p=0`. */

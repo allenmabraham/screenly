@@ -6,12 +6,30 @@ import type {
 
 const MAXIMUM_ATTEMPTS = 3;
 
+type SlackRepository = Pick<
+  VideoRepository,
+  | "getSlackVideo"
+  | "listPendingSlackUnfurls"
+  | "nextFailedSlackUnfurl"
+  | "markSlackUnfurlAttempt"
+  | "markSlackUnfurlDelivered"
+  | "markSlackUnfurlFailed"
+>;
+
 export class SlackNotifier {
   constructor(
-    private readonly repository: VideoRepository,
+    private readonly repository: SlackRepository,
     private readonly appUrl: string,
     private readonly botToken: string,
+    private readonly request = fetch,
   ) {}
+
+  async retryOneFailedUnfurl() {
+    const target = await this.repository.nextFailedSlackUnfurl(new URL(this.appUrl).origin);
+    if (!target) return;
+    const video = await this.repository.getSlackVideo(target.videoID);
+    if (video) await this.deliver(video, target, true);
+  }
 
   async refreshVideo(videoID: string) {
     const video = await this.repository.getSlackVideo(videoID);
@@ -24,18 +42,9 @@ export class SlackNotifier {
     const failures: Error[] = [];
 
     for (const unfurl of unfurls) {
-      await this.repository.markSlackUnfurlAttempt(unfurl.id);
       try {
-        await this.sendUnfurl(
-          unfurl,
-          buildUnfurl(video, unfurl.sharedUrl, this.appUrl),
-        );
-        await this.repository.markSlackUnfurlDelivered(
-          unfurl.id,
-          video.status,
-        );
+        await this.deliver(video, unfurl, false);
       } catch (error) {
-        await this.repository.markSlackUnfurlFailed(unfurl.id, error);
         failures.push(
           error instanceof Error
             ? error
@@ -52,16 +61,25 @@ export class SlackNotifier {
     }
   }
 
-  private async sendUnfurl(
+  private async deliver(
+    video: SlackVideo,
     target: PendingSlackUnfurl,
-    content: { blocks: Array<Record<string, unknown>> },
+    idleRetry: boolean,
   ) {
+    if (!video.slug) return;
+    const current = new URL(`/v/${encodeURIComponent(video.slug)}`, this.appUrl).href;
+    if (target.sharedUrl !== current && target.sharedUrl !== `${current}/`) return;
+    const content = buildUnfurl(video, target.sharedUrl, this.appUrl);
+    const attempts = idleRetry ? 1 : MAXIMUM_ATTEMPTS;
     let lastError: Error | null = null;
 
-    for (let attempt = 1; attempt <= MAXIMUM_ATTEMPTS; attempt += 1) {
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      // A link can be revoked or rotated while waiting for Slack to retry.
+      if (!await this.repository.markSlackUnfurlAttempt(target, video, idleRetry)) return;
       try {
-        const response = await fetch("https://slack.com/api/chat.unfurl", {
+        const response = await this.request("https://slack.com/api/chat.unfurl", {
           method: "POST",
+          signal: AbortSignal.timeout(5_000),
           headers: {
             Authorization: `Bearer ${this.botToken}`,
             "Content-Type": "application/json; charset=utf-8",
@@ -84,9 +102,9 @@ export class SlackNotifier {
 
         if (response.status === 429) {
           const retryAfter = Number(response.headers.get("retry-after") ?? "1");
-          await sleep(
-            Math.min(10, Number.isFinite(retryAfter) ? retryAfter : 1) * 1_000,
-          );
+          lastError = new Error("Slack rate limited the video unfurl.");
+          if (attempt === attempts || retryAfter > 10) break;
+          await sleep(Math.max(1, Number.isFinite(retryAfter) ? retryAfter : 1) * 1_000);
           continue;
         }
 
@@ -95,7 +113,7 @@ export class SlackNotifier {
           error?: unknown;
         } | null;
         if (response.ok && result?.ok === true) {
-          return;
+          return this.repository.markSlackUnfurlDelivered(target.id, video.status);
         }
 
         const errorCode =
@@ -122,12 +140,14 @@ export class SlackNotifier {
             : new Error("Slack unfurl request failed.");
       }
 
-      if (attempt < MAXIMUM_ATTEMPTS) {
+      if (attempt < attempts) {
         await sleep(250 * 2 ** (attempt - 1));
       }
     }
 
-    throw lastError ?? new Error("Slack unfurl request failed.");
+    const failure = lastError ?? new Error("Slack unfurl request failed.");
+    await this.repository.markSlackUnfurlFailed(target.id, failure);
+    throw failure;
   }
 }
 

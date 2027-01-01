@@ -1,5 +1,5 @@
-import { createReadStream, createWriteStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -22,9 +22,11 @@ type TransferProgressCallback = (
 export class ObjectStorage {
   private readonly bucket: string;
   private readonly client: S3Client;
+  private readonly scratchRoot: string;
 
   constructor(config: WorkerConfig) {
     this.bucket = config.STORAGE_BUCKET;
+    this.scratchRoot = path.resolve(config.PROCESSING_TEMP_DIR);
     this.client = new S3Client({
       region:
         config.STORAGE_BACKEND === "gcs" ? "auto" : config.STORAGE_REGION,
@@ -44,12 +46,23 @@ export class ObjectStorage {
     });
   }
 
+  private scratchPath(input: string) {
+    const resolved = path.resolve(input);
+    const relative = path.relative(this.scratchRoot, resolved);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("Media path is outside the worker scratch directory.");
+    }
+    return resolved;
+  }
+
   async download(
     key: string,
     destination: string,
+    expectedBytes: number,
     onProgress?: TransferProgressCallback,
     abortSignal?: AbortSignal,
   ) {
+    const output = this.scratchPath(destination);
     const response = await this.client.send(
       new GetObjectCommand({
         Bucket: this.bucket,
@@ -62,9 +75,19 @@ export class ObjectStorage {
       throw new Error(`Object ${key} did not return a Node.js byte stream.`);
     }
 
-    const totalBytes = Number(response.ContentLength ?? 0);
-    const counter = createCountingTransform(totalBytes, onProgress);
-    await pipeline(response.Body, counter, createWriteStream(destination));
+    if (response.ContentLength !== undefined && response.ContentLength !== expectedBytes) {
+      response.Body.destroy();
+      throw new Error("Recording length does not match its declared size.");
+    }
+    try {
+      const counter = createCountingTransform(expectedBytes, onProgress);
+      const destinationFile = await open(output, "wx", 0o600);
+      await pipeline(response.Body, counter, destinationFile.createWriteStream(), {
+        signal: abortSignal,
+      });
+    } finally {
+      response.Body.destroy();
+    }
   }
 
   async uploadFile(
@@ -73,22 +96,35 @@ export class ObjectStorage {
     onProgress?: TransferProgressCallback,
     abortSignal?: AbortSignal,
   ) {
-    const file = await stat(filePath);
-    const counter = createCountingTransform(file.size, onProgress);
-    const source = createReadStream(filePath);
-    source.once("error", (error) => counter.destroy(error));
-    source.pipe(counter);
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: counter,
-        ContentLength: file.size,
-        ContentType: contentTypeFor(filePath),
-        CacheControl: "public, max-age=31536000, immutable",
-      }),
-      { abortSignal },
-    );
+    const input = this.scratchPath(filePath);
+    // Stat and read from the same descriptor. Never follow a symlink in the
+    // generated media directory when selecting an object to publish.
+    const handle = await open(input, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const file = await handle.stat();
+      const counter = createCountingTransform(file.size, onProgress);
+      const source = handle.createReadStream({ autoClose: false });
+      source.once("error", (error) => counter.destroy(error));
+      source.pipe(counter);
+      try {
+        await this.client.send(
+          new PutObjectCommand({
+            Bucket: this.bucket,
+            Key: key,
+            Body: counter,
+            ContentLength: file.size,
+            ContentType: contentTypeFor(filePath),
+            CacheControl: "private, no-store",
+          }),
+          { abortSignal },
+        );
+      } finally {
+        source.destroy();
+        counter.destroy();
+      }
+    } finally {
+      await handle.close();
+    }
   }
 
   async uploadDirectory(
@@ -97,7 +133,7 @@ export class ObjectStorage {
     onProgress?: TransferProgressCallback,
     abortSignal?: AbortSignal,
   ) {
-    const entries = await readdir(directoryPath, {
+    const entries = await readdir(this.scratchPath(directoryPath), {
       recursive: true,
       withFileTypes: true,
     });
@@ -174,8 +210,15 @@ function createCountingTransform(
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       transferredBytes += chunk.length;
+      if (transferredBytes > totalBytes) {
+        callback(new Error("Transfer exceeds its declared size."));
+        return;
+      }
       onProgress?.(transferredBytes, totalBytes);
       callback(null, chunk);
+    },
+    flush(callback) {
+      callback(transferredBytes === totalBytes ? null : new Error("Incomplete transfer."));
     },
   });
 }

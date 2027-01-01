@@ -16,6 +16,34 @@ test("worker config defaults to continuous pool mode", () => {
   assert.equal(config.VIDEO_ID, undefined);
   assert.equal(config.WORKER_POLL_INTERVAL_MS, 1_000);
   assert.equal(config.PROCESSING_MAX_ATTEMPTS, 4);
+  assert.equal(config.MAX_RECORDING_BYTES, 1024 ** 3);
+  assert.equal(config.HLS_THRESHOLD_SECONDS, 0);
+  assert.equal(config.FFMPEG_THREADS, 2);
+  assert.equal(config.FFMPEG_TIMEOUT_SECONDS, 1800);
+});
+
+test("worker media limits permit safe overrides and reject unbounded settings", () => {
+  const config = parseConfig({
+    ...requiredEnvironment,
+    HLS_THRESHOLD_SECONDS: "1200",
+    FFMPEG_THREADS: "1",
+    FFMPEG_TIMEOUT_SECONDS: "900",
+    MAX_RECORDING_BYTES: "5000000",
+  });
+  assert.equal(config.HLS_THRESHOLD_SECONDS, 1200);
+  assert.equal(config.FFMPEG_THREADS, 1);
+  assert.equal(config.FFMPEG_TIMEOUT_SECONDS, 900);
+  assert.equal(config.MAX_RECORDING_BYTES, 5000000);
+  for (const invalid of [
+    { FFMPEG_THREADS: "0" },
+    { FFMPEG_THREADS: "9" },
+    { FFMPEG_TIMEOUT_SECONDS: "0" },
+    { FFMPEG_TIMEOUT_SECONDS: "86401" },
+    { MAX_RECORDING_BYTES: "-1" },
+    { HLS_THRESHOLD_SECONDS: "-1" },
+  ]) {
+    assert.throws(() => parseConfig({ ...requiredEnvironment, ...invalid }));
+  }
 });
 
 test("worker config preserves one-shot video mode", () => {

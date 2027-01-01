@@ -26,7 +26,10 @@ const configSchema = z.object({
   STORAGE_REGION: z.string().min(1).default("auto"),
   STORAGE_SECRET_ACCESS_KEY: z.string().min(1),
   SLACK_BOT_TOKEN: optionalSecret,
-  HLS_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(1_200),
+  MAX_RECORDING_BYTES: z.coerce.number().int().positive().max(100 * 1024 ** 3).default(1024 ** 3),
+  HLS_THRESHOLD_SECONDS: z.coerce.number().int().nonnegative().default(0),
+  FFMPEG_THREADS: z.coerce.number().int().min(1).max(8).default(2),
+  FFMPEG_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(86_400).default(1_800),
   PROCESSING_TEMP_DIR: z.string().min(1).default("/tmp/screenly"),
   PROCESSING_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(4),
   WORKER_POLL_INTERVAL_MS: z.coerce

@@ -27,7 +27,7 @@ test("stage plan includes only work selected by the probe", () => {
     createStagePlan({
       durationSeconds: 120,
       sizeBytes: 50 * 1_024 * 1_024,
-      needsTranscode: false,
+      playback: "source",
       needsHls: false,
     }).map((entry) => entry.stage),
     ["generating_preview", "uploading_assets", "finalizing"],
@@ -37,7 +37,7 @@ test("stage plan includes only work selected by the probe", () => {
     createStagePlan({
       durationSeconds: 1_500,
       sizeBytes: 500 * 1_024 * 1_024,
-      needsTranscode: true,
+      playback: "encode",
       needsHls: true,
     }).map((entry) => entry.stage),
     [
@@ -51,17 +51,25 @@ test("stage plan includes only work selected by the probe", () => {
   );
 });
 
+test("remux reserves upload time but skips video encoding cost", () => {
+  const input = { durationSeconds: 1200, sizeBytes: 500 * 1024 * 1024, needsHls: false };
+  const remux = createStagePlan({ ...input, playback: "remux" });
+  const encode = createStagePlan({ ...input, playback: "encode" });
+  assert.ok(remux[0]!.estimatedSeconds < encode[0]!.estimatedSeconds);
+  assert.equal(remux[1]?.estimatedSeconds, 20);
+});
+
 test("large ready-to-stream files reserve transfer time in the ETA", () => {
   const small = createStagePlan({
     durationSeconds: 1_500,
     sizeBytes: 50 * 1_024 * 1_024,
-    needsTranscode: false,
+    playback: "source",
     needsHls: true,
   });
   const large = createStagePlan({
     durationSeconds: 1_500,
     sizeBytes: 5 * 1_024 * 1_024 * 1_024,
-    needsTranscode: false,
+    playback: "source",
     needsHls: true,
   });
 

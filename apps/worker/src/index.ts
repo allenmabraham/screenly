@@ -9,6 +9,7 @@ import {
   generateHLS,
   generateThumbnail,
   probeMedia,
+  shouldPackageHls,
   transcodeToMP4,
 } from "./media.js";
 import {
@@ -112,6 +113,7 @@ async function runWorkerPool(config: WorkerConfig) {
   const context = createProcessorContext(config);
   const { repository, slackNotifier } = context;
   const shutdown = new AbortController();
+  let nextSlackRetryAt = 0;
   const requestShutdown = () => shutdown.abort();
   process.once("SIGINT", requestShutdown);
   process.once("SIGTERM", requestShutdown);
@@ -144,6 +146,12 @@ async function runWorkerPool(config: WorkerConfig) {
           config.PROCESSING_MAX_ATTEMPTS,
         );
         if (!video) {
+          if (slackNotifier && Date.now() >= nextSlackRetryAt) {
+            nextSlackRetryAt = Date.now() + 30_000;
+            await slackNotifier.retryOneFailedUnfurl().catch((error) => {
+              logSlackRefreshError(null, error);
+            });
+          }
           return null;
         }
         logClaim(video);
@@ -194,7 +202,12 @@ async function processClaimedVideo(
       ...update,
     }),
   );
-    const workDirectory = path.join(
+    const mediaLimits = {
+      threads: config.FFMPEG_THREADS,
+      timeoutSeconds: config.FFMPEG_TIMEOUT_SECONDS,
+      signal: progress.abortSignal,
+    };
+    const workDirectory = path.resolve(
       config.PROCESSING_TEMP_DIR,
       `${video.id}-${leaseID}`,
     );
@@ -211,10 +224,18 @@ async function processClaimedVideo(
     let processingCompleted = false;
 
     try {
-      await storage.deletePrefix(`${attemptsPrefix}/`).catch((storageError) => {
-        logAttemptCleanupError(video.id, storageError);
-      });
-      await mkdir(workDirectory, { recursive: true });
+      // Only the committed winner can sweep other leases' objects. An expired
+      // worker may resume here after a newer lease already published its files.
+      if (
+        !Number.isSafeInteger(video.sizeBytes) ||
+        video.sizeBytes < 1 ||
+        video.sizeBytes > config.MAX_RECORDING_BYTES
+      ) {
+        throw new Error(
+          `Invalid recording size; MAX_RECORDING_BYTES is ${config.MAX_RECORDING_BYTES}.`,
+        );
+      }
+      await mkdir(workDirectory, { recursive: true, mode: 0o700 });
       await assertScratchSpace(workDirectory, video.sizeBytes);
       await progress.beginStage("downloading");
       console.log(
@@ -228,6 +249,7 @@ async function processClaimedVideo(
       await storage.download(
         video.sourceObjectKey,
         sourcePath,
+        video.sizeBytes,
         (transferredBytes, totalBytes) => {
           const measurement = downloadRate.sample(
             transferredBytes,
@@ -242,7 +264,11 @@ async function processClaimedVideo(
       await progress.completeStage();
 
       await progress.beginStage("inspecting");
-      const sourceProbe = await probeMedia(sourcePath);
+      const sourceProbe = await probeMedia(sourcePath, mediaLimits);
+      const needsHls = shouldPackageHls(
+        sourceProbe.durationSeconds,
+        config.HLS_THRESHOLD_SECONDS,
+      );
       await repository.setDuration(
         video.id,
         leaseID,
@@ -252,22 +278,24 @@ async function processClaimedVideo(
         createStagePlan({
           durationSeconds: sourceProbe.durationSeconds,
           sizeBytes: video.sizeBytes,
-          needsTranscode: !sourceProbe.isWebCompatible,
-          needsHls:
-            sourceProbe.durationSeconds >= config.HLS_THRESHOLD_SECONDS,
+          playback: sourceProbe.playback,
+          needsHls,
         }),
       );
       progress.report(1, null, true);
       await progress.completeStage();
       let finalPlaybackPath = sourcePath;
       let playbackObjectKey = video.sourceObjectKey;
+      let playbackProbe = sourceProbe;
 
-      if (!sourceProbe.isWebCompatible) {
+      if (sourceProbe.playback !== "source") {
         await progress.beginStage("transcoding");
+        const remainingBytes = await assertScratchSpace(workDirectory, video.sizeBytes);
         console.log(
           JSON.stringify({
             level: "info",
-            message: "Transcoding recording for browser playback.",
+            message: "Preparing recording for browser playback.",
+            playback: sourceProbe.playback,
             videoID: video.id,
             audioTracks: sourceProbe.audio.length,
           }),
@@ -276,6 +304,8 @@ async function processClaimedVideo(
           sourcePath,
           playbackPath,
           sourceProbe,
+          mediaLimits,
+          Math.min(remainingBytes, 2 * config.MAX_RECORDING_BYTES),
           (measurement) => {
             progress.report(
               measurement.fraction,
@@ -283,6 +313,11 @@ async function processClaimedVideo(
             );
           },
         );
+        playbackProbe = await probeMedia(playbackPath, mediaLimits);
+        if (playbackProbe.playback !== "source") {
+          throw new Error("Generated playback is not a compatible MP4.");
+        }
+        await rm(sourcePath);
         await progress.completeStage();
         finalPlaybackPath = playbackPath;
         playbackObjectKey = `${objectPrefix}/video.mp4`;
@@ -306,29 +341,23 @@ async function processClaimedVideo(
         await progress.completeStage();
       }
 
-      const playbackProbe =
-        finalPlaybackPath === sourcePath
-          ? sourceProbe
-          : await probeMedia(finalPlaybackPath);
       await progress.beginStage("generating_preview");
-      await Promise.all([
-        generateThumbnail(
-          finalPlaybackPath,
-          thumbnailPath,
-          playbackProbe.durationSeconds,
-        ),
-        generateAnimatedPreview(
-          finalPlaybackPath,
-          previewPath,
-          playbackProbe.durationSeconds,
-          (measurement) => {
-            progress.report(
-              measurement.fraction,
-              measurement.etaSeconds,
-            );
-          },
-        ),
-      ]);
+      // Keep a single decoder resident, even for high-resolution recordings.
+      await generateThumbnail(
+        finalPlaybackPath,
+        thumbnailPath,
+        playbackProbe.durationSeconds,
+        mediaLimits,
+      );
+      await generateAnimatedPreview(
+        finalPlaybackPath,
+        previewPath,
+        playbackProbe.durationSeconds,
+        mediaLimits,
+        (measurement) => {
+          progress.report(measurement.fraction, measurement.etaSeconds);
+        },
+      );
       await progress.completeStage();
 
       const thumbnailObjectKey = `${objectPrefix}/thumbnail.jpg`;
@@ -338,51 +367,38 @@ async function processClaimedVideo(
         stat(previewPath),
       ]);
       const assetTotalBytes = thumbnailFile.size + previewFile.size;
-      const assetProgress = new Map<string, number>([
-        [thumbnailPath, 0],
-        [previewPath, 0],
-      ]);
       const assetUploadRate = new TransferRateEstimator();
       await progress.beginStage("uploading_assets");
-      await Promise.all([
-        storage.uploadFile(
-          thumbnailPath,
-          thumbnailObjectKey,
+      // Complete each upload before starting another so cleanup cannot race
+      // a still-running PUT on failure.
+      for (const [file, key, offset] of [
+        [thumbnailPath, thumbnailObjectKey, 0],
+        [previewPath, previewObjectKey, thumbnailFile.size],
+      ] as const) {
+        await storage.uploadFile(
+          file,
+          key,
           (transferredBytes) => {
-            assetProgress.set(thumbnailPath, transferredBytes);
-            reportAggregateTransfer(
-              assetProgress,
+            const measurement = assetUploadRate.sample(
+              offset + transferredBytes,
               assetTotalBytes,
-              assetUploadRate,
-              progress,
             );
+            progress.report(measurement.fraction, measurement.etaSeconds);
           },
           progress.abortSignal,
-        ),
-        storage.uploadFile(
-          previewPath,
-          previewObjectKey,
-          (transferredBytes) => {
-            assetProgress.set(previewPath, transferredBytes);
-            reportAggregateTransfer(
-              assetProgress,
-              assetTotalBytes,
-              assetUploadRate,
-              progress,
-            );
-          },
-          progress.abortSignal,
-        ),
-      ]);
+        );
+      }
       await progress.completeStage();
 
       let hlsManifestObjectKey: string | null = null;
-      if (playbackProbe.durationSeconds >= config.HLS_THRESHOLD_SECONDS) {
+      if (needsHls) {
         await progress.beginStage("packaging_hls");
+        await assertScratchSpace(workDirectory, (await stat(finalPlaybackPath)).size);
         await generateHLS(
           finalPlaybackPath,
           hlsDirectory,
           playbackProbe.durationSeconds,
+          mediaLimits,
           (measurement) => {
             progress.report(
               measurement.fraction * 0.8,
@@ -428,7 +444,9 @@ async function processClaimedVideo(
         .catch((storageError) => {
           logAttemptCleanupError(video.id, storageError);
         });
-      await slackNotifier?.refreshVideo(video.id);
+      await slackNotifier?.refreshVideo(video.id).catch((error) => {
+        logSlackRefreshError(video.id, error);
+      });
 
       console.log(
         JSON.stringify({
@@ -436,7 +454,8 @@ async function processClaimedVideo(
           message: "Video processing completed.",
           videoID: video.id,
           durationSeconds: playbackProbe.durationSeconds,
-          transcoded: !sourceProbe.isWebCompatible,
+          transcoded: sourceProbe.playback === "encode",
+          playback: sourceProbe.playback,
           generatedHLS: Boolean(hlsManifestObjectKey),
         }),
       );
@@ -541,25 +560,11 @@ function logWorkerLoopEvent(
   );
 }
 
-function reportAggregateTransfer(
-  transferredByFile: Map<string, number>,
-  totalBytes: number,
-  rate: TransferRateEstimator,
-  progress: ProcessingProgressReporter,
-) {
-  const transferredBytes = [...transferredByFile.values()].reduce(
-    (total, value) => total + value,
-    0,
-  );
-  const measurement = rate.sample(transferredBytes, totalBytes);
-  progress.report(measurement.fraction, measurement.etaSeconds);
-}
-
 function sleep(milliseconds: number) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function logSlackRefreshError(videoID: string, error: unknown) {
+function logSlackRefreshError(videoID: string | null, error: unknown) {
   console.error(
     JSON.stringify({
       level: "error",
