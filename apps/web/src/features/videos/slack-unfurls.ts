@@ -39,8 +39,7 @@ export async function handleSlackLinkSharedEvent(
         JSON.stringify({
           level: "error",
           message: "Could not create Slack video unfurl.",
-          slug,
-          error: error instanceof Error ? error.message : String(error),
+          error: error instanceof Error ? error.name : "unknown",
         }),
       );
     }
@@ -59,7 +58,6 @@ async function unfurlVideoLink(
   const [video] = await getDb()
     .select({
       id: videos.id,
-      slug: videos.slug,
       title: videos.title,
       recorderName: videos.recorderName,
       status: videos.status,
@@ -69,7 +67,7 @@ async function unfurlVideoLink(
       processingEtaSeconds: videos.processingEtaSeconds,
     })
     .from(videos)
-    .where(eq(videos.slug, slug))
+    .where(eq(videos.publicSlug, slug))
     .limit(1);
 
   if (!video) {
@@ -123,7 +121,7 @@ async function unfurlVideoLink(
       target,
       content: buildSlackUnfurl(
         {
-          slug: video.slug,
+          slug,
           title: video.title,
           recorderName: video.recorderName,
           status: video.status,

@@ -1,0 +1,3 @@
+ALTER TABLE "recorder_tokens" ADD COLUMN "device_session_id" uuid;--> statement-breakpoint
+ALTER TABLE "recorder_tokens" ADD CONSTRAINT "recorder_tokens_device_session_id_user_sessions_id_fk" FOREIGN KEY ("device_session_id") REFERENCES "public"."user_sessions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "recorder_tokens_session_unique" ON "recorder_tokens" USING btree ("device_session_id");

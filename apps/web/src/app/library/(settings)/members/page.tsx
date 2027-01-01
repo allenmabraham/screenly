@@ -57,9 +57,11 @@ export default async function MembersPage() {
 
         <div className="settings-stack">
           <MemberManager
+            key={`${authentication.workspace.id}:${access.members.map((member) => member.userId).join(",")}`}
             currentRole={authentication.workspace.role}
             invitations={access.invitations}
             members={access.members}
+            workspaceId={authentication.workspace.id}
           />
         </div>
       </main>

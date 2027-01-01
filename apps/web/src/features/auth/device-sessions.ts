@@ -5,26 +5,96 @@ import { and, eq, gt, isNull } from "drizzle-orm";
 import { getDb } from "@/db";
 import { users, userSessions } from "@/db/schema";
 
+import {
+  issueRecorderToken,
+  revokeDeviceRecorderToken,
+} from "./recorder-tokens";
+import { getUserWorkspace } from "./users";
+
 const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1_000;
 
-export async function createDeviceSession(userId: string, deviceName: string) {
+export async function createDeviceSession(
+  userId: string,
+  deviceName: string,
+  workspaceId: string,
+) {
   const token = `screenly_user_${randomBytes(32).toString("base64url")}`;
   const expiresAt = new Date(Date.now() + SESSION_DURATION_MS);
-  const [session] = await getDb()
-    .insert(userSessions)
-    .values({
-      userId,
-      tokenHash: hashOpaqueToken(token),
+  return getDb().transaction(async (tx) => {
+    const activeWorkspace = await getUserWorkspace(userId, workspaceId, tx);
+    if (!activeWorkspace) {
+      return null;
+    }
+
+    const [session] = await tx
+      .insert(userSessions)
+      .values({
+        userId,
+        tokenHash: hashOpaqueToken(token),
+        deviceName,
+        expiresAt,
+      })
+      .returning({ id: userSessions.id });
+
+    const recorderToken = await issueRecorderToken(
+      tx,
+      workspaceId,
       deviceName,
-      expiresAt,
-    })
-    .returning({ id: userSessions.id });
+      userId,
+      session.id,
+    );
+    if (!recorderToken) {
+      throw new Error("The recorder token could not be created.");
+    }
+    return {
+      sessionToken: token,
+      sessionExpiresAt: expiresAt.toISOString(),
+      activeWorkspace,
+      recorderToken,
+    };
+  });
+}
 
-  if (!session) {
-    throw new Error("The device session could not be created.");
-  }
+export async function switchDeviceWorkspace(
+  userId: string,
+  sessionId: string,
+  workspaceId: string,
+) {
+  return getDb().transaction(async (tx) => {
+    const activeWorkspace = await getUserWorkspace(userId, workspaceId, tx);
+    if (!activeWorkspace) {
+      return null;
+    }
 
-  return { token, expiresAt: expiresAt.toISOString() };
+    // Serialize rotation with logout, using the authenticated device's name.
+    const [session] = await tx
+      .select({ deviceName: userSessions.deviceName })
+      .from(userSessions)
+      .where(
+        and(
+          eq(userSessions.id, sessionId),
+          eq(userSessions.userId, userId),
+          isNull(userSessions.revokedAt),
+          gt(userSessions.expiresAt, new Date()),
+        ),
+      )
+      .for("update");
+    if (!session) {
+      return "unauthorized" as const;
+    }
+
+    const recorderToken = await issueRecorderToken(
+      tx,
+      workspaceId,
+      session.deviceName,
+      userId,
+      sessionId,
+    );
+    if (!recorderToken) {
+      return "unauthorized" as const;
+    }
+    return { activeWorkspace, recorderToken };
+  });
 }
 
 export async function authenticateDeviceRequest(request: Request) {
@@ -78,22 +148,24 @@ export async function revokeDeviceSession(request: Request) {
     return false;
   }
 
-  const [session] = await getDb()
-    .update(userSessions)
-    .set({ revokedAt: new Date() })
-    .where(
-      and(
-        eq(userSessions.tokenHash, hashOpaqueToken(token)),
-        isNull(userSessions.revokedAt),
-      ),
-    )
-    .returning({
-      id: userSessions.id,
-      userId: userSessions.userId,
-      deviceName: userSessions.deviceName,
-    });
+  return getDb().transaction(async (tx) => {
+    const [session] = await tx
+      .update(userSessions)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(userSessions.tokenHash, hashOpaqueToken(token)),
+          isNull(userSessions.revokedAt),
+        ),
+      )
+      .returning({ id: userSessions.id, userId: userSessions.userId });
 
-  return session ?? null;
+    if (!session) {
+      return false;
+    }
+    await revokeDeviceRecorderToken(tx, session.userId, session.id);
+    return true;
+  });
 }
 
 export function hashOpaqueToken(token: string) {

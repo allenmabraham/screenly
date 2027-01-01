@@ -3,9 +3,8 @@ import { z } from "zod";
 import {
   authenticateDeviceRequest,
   deviceUnauthorizedResponse,
+  switchDeviceWorkspace,
 } from "@/features/auth/device-sessions";
-import { createRecorderToken } from "@/features/auth/recorder-tokens";
-import { getUserWorkspace } from "@/features/auth/users";
 import { apiErrorResponse } from "@/lib/api";
 
 export const runtime = "nodejs";
@@ -23,11 +22,15 @@ export async function POST(request: Request) {
     }
 
     const input = switchWorkspaceSchema.parse(await request.json());
-    const activeWorkspace = await getUserWorkspace(
+    const result = await switchDeviceWorkspace(
       authentication.user.id,
+      authentication.sessionId,
       input.workspaceId,
     );
-    if (!activeWorkspace) {
+    if (result === "unauthorized") {
+      return deviceUnauthorizedResponse();
+    }
+    if (!result) {
       return Response.json(
         {
           error: {
@@ -39,13 +42,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const recorderToken = await createRecorderToken(
-      activeWorkspace.id,
-      input.deviceName,
-      authentication.user.id,
-    );
-
-    return Response.json({ activeWorkspace, recorderToken }, { status: 201 });
+    return Response.json(result, {
+      status: 201,
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return apiErrorResponse(error);
   }

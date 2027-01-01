@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Field, PasswordField } from "@/components/ui/field";
 import { AlertTriangleIcon } from "@/components/ui/icons";
 
-export function LoginForm() {
+export function LoginForm({ destination }: { destination: string }) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -36,7 +36,7 @@ export function LoginForm() {
       return;
     }
 
-    router.replace("/library");
+    router.replace(destination);
     router.refresh();
   }
 

@@ -1,16 +1,18 @@
 import { apiErrorResponse } from "@/lib/api";
-import { getPublicVideoBySlug } from "@/features/videos/video-service";
+import { getVideoBySlug } from "@/features/videos/video-service";
+import { getRequestAuth } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ slug: string }> },
 ) {
   try {
     const { slug } = await params;
-    const video = await getPublicVideoBySlug(slug);
+    const auth = await getRequestAuth(request);
+    const video = await getVideoBySlug(slug, auth?.user.id);
 
     if (!video) {
       return Response.json(

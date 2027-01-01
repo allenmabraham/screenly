@@ -7,16 +7,10 @@ import {
   revokeDeviceSession,
 } from "@/features/auth/device-sessions";
 import {
-  createRecorderToken,
-  revokeRecorderTokensForDevice,
-} from "@/features/auth/recorder-tokens";
-import {
   authenticateCredentials,
   listUserWorkspaces,
 } from "@/features/auth/users";
-import {
-  apiErrorResponse,
-} from "@/lib/api";
+import { apiErrorResponse } from "@/lib/api";
 import { credentialAttempt, rateLimitedResponse } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -45,22 +39,19 @@ export async function POST(request: Request) {
       return invalidCredentialsResponse();
     }
 
-    attempt.success();
-    const [session, recorderToken] = await Promise.all([
-      createDeviceSession(user.id, input.deviceName),
-      createRecorderToken(activeWorkspace.id, input.deviceName, user.id),
-    ]);
+    const session = await createDeviceSession(
+      user.id,
+      input.deviceName,
+      activeWorkspace.id,
+    );
+    if (!session) {
+      return invalidCredentialsResponse();
+    }
 
+    attempt.success();
     return Response.json(
-      {
-        sessionToken: session.token,
-        sessionExpiresAt: session.expiresAt,
-        user,
-        workspaces,
-        activeWorkspace,
-        recorderToken,
-      },
-      { status: 201 },
+      { ...session, user, workspaces },
+      { status: 201, headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     return apiErrorResponse(error);
@@ -91,10 +82,6 @@ export async function DELETE(request: Request) {
       return deviceUnauthorizedResponse();
     }
 
-    await revokeRecorderTokensForDevice(
-      revokedSession.userId,
-      revokedSession.deviceName,
-    );
     return new Response(null, { status: 204 });
   } catch (error) {
     return apiErrorResponse(error);

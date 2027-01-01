@@ -22,6 +22,7 @@ import {
   XIcon,
 } from "@/components/ui/icons";
 import { Menu } from "@/components/ui/menu";
+import { useTrackPlayback } from "@/components/view-tracker";
 import { formatDuration } from "@/lib/format";
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -88,6 +89,7 @@ export function VideoPlayer({
   posterUrl,
   durationSeconds,
 }: VideoPlayerProps) {
+  const trackPlayback = useTrackPlayback(slug);
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
@@ -494,6 +496,7 @@ export function VideoPlayer({
           paint();
         }}
         onPause={() => setControlsVisible(true)}
+        onPlaying={trackPlayback}
         onPlay={() => {
           setHasEnded(false);
           setIsPlaying(true);

@@ -50,6 +50,20 @@
       "when": 1784692041885,
       "tag": "0006_harsh_moira_mactaggert",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798779686787,
+      "tag": "0007_team_recording_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798779961007,
+      "tag": "0008_recorder_device_session",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { cache } from "react";
 
 import { SiteFooter } from "@/components/layout/site-footer";
@@ -8,18 +8,21 @@ import { SiteHeader } from "@/components/layout/site-header";
 import { ProcessingState } from "@/components/video/processing-state";
 import { PLAYER_SHORTCUTS } from "@/components/video/player-shortcuts";
 import { VideoPlayer } from "@/components/video/video-player";
-import { ViewTracker } from "@/components/view-tracker";
 import { Avatar } from "@/components/ui/avatar";
 import { CopyButton } from "@/components/ui/copy-button";
 import { AlertTriangleIcon, ClockIcon, EyeIcon } from "@/components/ui/icons";
 import { ToastProvider } from "@/components/ui/toast";
-import { getPublicVideoBySlug } from "@/features/videos/video-service";
+import { validRecordingSlug } from "@/features/videos/access";
+import { getVideoBySlug } from "@/features/videos/video-service";
 import { formatCount, formatDate, formatDuration } from "@/lib/format";
 import { getCookieSessionAuth } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-const getVideo = cache(getPublicVideoBySlug);
+const getSession = cache(getCookieSessionAuth);
+const getVideo = cache(async (slug: string) =>
+  getVideoBySlug(slug, (await getSession())?.user.id),
+);
 
 export async function generateMetadata({
   params,
@@ -29,8 +32,8 @@ export async function generateMetadata({
   const { slug } = await params;
   const video = await getVideo(slug);
 
-  if (!video) {
-    return { title: "Video not found" };
+  if (!video?.isPublicLink) {
+    return { title: "Team recording", robots: { index: false, follow: false } };
   }
 
   const description = `Watch a recording shared by ${video.recorderName}.`;
@@ -44,6 +47,7 @@ export async function generateMetadata({
 
   return {
     title: video.title,
+    robots: { index: false, follow: false },
     description,
     alternates: canonicalUrl ? { canonical: canonicalUrl } : undefined,
     openGraph: {
@@ -90,15 +94,18 @@ export default async function VideoPage({
   const { slug } = await params;
   const [video, authentication] = await Promise.all([
     getVideo(slug),
-    getCookieSessionAuth(),
+    getSession(),
   ]);
 
   if (!video) {
+    if (!authentication && validRecordingSlug(slug)) {
+      redirect(`/login?recording=${encodeURIComponent(slug)}`);
+    }
     notFound();
   }
 
   const isReady = video.status === "ready" && video.playbackUrl;
-  const embedUrl = absoluteAppUrl(`/embed/v/${encodeURIComponent(video.slug)}`);
+  const embedUrl = video.isPublicLink && absoluteAppUrl(`/embed/v/${encodeURIComponent(video.slug)}`);
 
   return (
     <ToastProvider>
@@ -128,8 +135,8 @@ export default async function VideoPage({
               <div>
                 <p className="viewer__failed-title">Processing failed</p>
                 <p className="viewer__failed-body">
-                  Something went wrong while preparing this recording. The person
-                  who recorded it can retry processing from their library.
+                  The creator or a workspace admin can retry processing from
+                  the recording’s menu in the library.
                 </p>
               </div>
             </div>
@@ -139,6 +146,10 @@ export default async function VideoPage({
         <div className="viewer__details">
           <div className="viewer__headline">
             <h1 className="viewer__title">{video.title}</h1>
+            <p className="viewer__meta">
+              {video.isPublicLink ? "Anyone with this link can watch." : "Team link · Sign-in required."}
+              {" "}Playback by signed-in teammates is visible to this workspace.
+            </p>
             <div className="viewer__meta">
               <span className="viewer__author">
                 <Avatar name={video.recorderName} size="sm" />
@@ -167,7 +178,7 @@ export default async function VideoPage({
 
           <div className="viewer__actions">
             <CopyButton
-              label="Copy link"
+              label={video.isPublicLink ? "Copy public link" : "Copy team link"}
               toastMessage="Share link copied to your clipboard."
             />
             {isReady && embedUrl ? (
@@ -206,7 +217,6 @@ export default async function VideoPage({
       </main>
 
       <SiteFooter />
-      {video.status === "ready" ? <ViewTracker slug={video.slug} /> : null}
     </ToastProvider>
   );
 }

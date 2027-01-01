@@ -24,7 +24,6 @@ export async function authenticateUploadRequest(request: Request) {
       timingSafeEqual(expected, received)
     ) {
       return {
-        recorderName: null,
         workspaceId: DEFAULT_WORKSPACE_ID,
         ownerUserId: null,
       };
@@ -34,7 +33,6 @@ export async function authenticateUploadRequest(request: Request) {
   const recorder = await authenticateRecorderToken(receivedToken);
   return recorder
     ? {
-        recorderName: recorder.name,
         workspaceId: recorder.workspaceId,
         ownerUserId: recorder.createdByUserId,
       }

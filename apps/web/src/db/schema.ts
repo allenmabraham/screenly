@@ -155,6 +155,7 @@ export const videos = pgTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: "restrict" }),
     slug: varchar("slug", { length: 16 }).notNull(),
+    publicSlug: varchar("public_slug", { length: 16 }),
     title: varchar("title", { length: 240 }).notNull(),
     recorderName: varchar("recorder_name", { length: 120 })
       .notNull()
@@ -201,6 +202,7 @@ export const videos = pgTable(
   },
   (table) => [
     uniqueIndex("videos_slug_unique").on(table.slug),
+    uniqueIndex("videos_public_slug_unique").on(table.publicSlug),
     index("videos_status_created_at_index").on(table.status, table.createdAt),
     index("videos_workspace_created_at_index").on(
       table.workspaceId,
@@ -295,6 +297,9 @@ export const recorderTokens = pgTable(
   "recorder_tokens",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    deviceSessionId: uuid("device_session_id").references(() => userSessions.id, {
+      onDelete: "cascade",
+    }),
     workspaceId: uuid("workspace_id")
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
@@ -312,6 +317,7 @@ export const recorderTokens = pgTable(
   },
   (table) => [
     uniqueIndex("recorder_tokens_hash_unique").on(table.tokenHash),
+    uniqueIndex("recorder_tokens_session_unique").on(table.deviceSessionId),
     index("recorder_tokens_created_at_index").on(table.createdAt),
     index("recorder_tokens_workspace_id_index").on(table.workspaceId),
   ],

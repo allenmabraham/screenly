@@ -33,7 +33,7 @@ export async function DELETE(
       )
       .limit(1);
 
-    if (!video) {
+    if (!video || video.ownerUserId !== authentication.ownerUserId) {
       return new Response(null, { status: 204 });
     }
 
@@ -59,6 +59,7 @@ export async function DELETE(
         and(
           eq(videos.id, video.id),
           eq(videos.workspaceId, authentication.workspaceId),
+          eq(videos.status, "uploading"),
         ),
       );
 

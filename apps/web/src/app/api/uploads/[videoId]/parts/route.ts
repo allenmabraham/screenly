@@ -9,6 +9,7 @@ import {
   unauthorizedResponse,
 } from "@/lib/api";
 import { signUploadParts } from "@/lib/storage";
+import { expectedParts } from "@/lib/upload-parts";
 
 export const runtime = "nodejs";
 
@@ -38,6 +39,8 @@ export async function POST(
     const [video] = await getDb()
       .select({
         status: videos.status,
+        ownerUserId: videos.ownerUserId,
+        sizeBytes: videos.sizeBytes,
         sourceObjectKey: videos.sourceObjectKey,
         multipartUploadId: videos.multipartUploadId,
       })
@@ -50,7 +53,7 @@ export async function POST(
       )
       .limit(1);
 
-    if (!video) {
+    if (!video || video.ownerUserId !== authentication.ownerUserId) {
       return Response.json(
         {
           error: {
@@ -71,6 +74,17 @@ export async function POST(
           },
         },
         { status: 409 },
+      );
+    }
+
+    if (
+      input.partNumbers.some(
+        (number) => number > expectedParts(video.sizeBytes),
+      )
+    ) {
+      return Response.json(
+        { error: { code: "invalid_part", message: "Part outside recording." } },
+        { status: 400 },
       );
     }
 

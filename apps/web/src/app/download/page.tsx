@@ -32,7 +32,7 @@ const FEATURES = [
   {
     Icon: BoltIcon,
     title: "Share link before the upload",
-    body: "The link is on your clipboard the moment you stop recording.",
+    body: "Your team link is copied when the upload starts. Viewers sign in to watch.",
   },
   {
     Icon: FilmIcon,
@@ -42,7 +42,7 @@ const FEATURES = [
   {
     Icon: ChatIcon,
     title: "Slack-native playback",
-    body: "Pasted links unfurl into an inline player and update when ready.",
+    body: "Optional public links can play inline in Slack. Team links stay private.",
   },
   {
     Icon: UsersIcon,
@@ -65,7 +65,7 @@ const PLATFORMS: Record<DesktopPlatform, PlatformInfo> = {
     packages: [{ platform: "macos", label: "Download .dmg" }],
     steps: [
       "Open the downloaded DMG and drag Screenly to Applications.",
-      "Launch it and grant Screen Recording and Microphone access in System Settings.",
+      "Grant Screen Recording access. Allow microphone and camera only if you use them.",
       "Sign in with your Screenly account and pick a capture source from the menu bar.",
     ],
   },
@@ -105,7 +105,9 @@ export default async function DownloadPage() {
   const detected = detectDesktopPlatform(requestHeaders.get("user-agent"));
   const featured = detected ?? "macos";
   const featuredInfo = PLATFORMS[featured];
-  const featuredRelease = releases[featuredInfo.packages[0]!.platform];
+  const featuredRelease = featuredInfo.packages
+    .map(({ platform }) => releases[platform])
+    .find(Boolean);
   const orderedPlatforms = [
     featured,
     ...PLATFORM_ORDER.filter((platform) => platform !== featured),
@@ -236,7 +238,8 @@ function PlatformCard({
   const published = info.packages
     .map((item) => ({ ...item, release: releases[item.platform] }))
     .filter(
-      (item): item is typeof item & { release: Release } => item.release !== null,
+      (item): item is typeof item & { release: Release } =>
+        item.release !== null,
     );
   const version = published[0]?.release.version;
 
@@ -257,7 +260,10 @@ function PlatformCard({
           <div className="download__platform-actions">
             {published.map(({ platform, label, release }) => (
               <a
-                className={buttonClassName({ size: "sm", variant: "secondary" })}
+                className={buttonClassName({
+                  size: "sm",
+                  variant: "secondary",
+                })}
                 download
                 href={release.downloadURL}
                 key={platform}
@@ -271,7 +277,10 @@ function PlatformCard({
           {published
             .filter(({ release }) => release.sha256)
             .map(({ platform, label, release }) => (
-              <div className="download__checksum download__checksum--compact" key={platform}>
+              <div
+                className="download__checksum download__checksum--compact"
+                key={platform}
+              >
                 <span className="download__checksum-label">
                   {published.length > 1 ? `${label} SHA-256` : "SHA-256"}
                 </span>

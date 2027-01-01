@@ -75,8 +75,16 @@ export async function listUserWorkspaces(userId: string) {
   return rows;
 }
 
-export async function getUserWorkspace(userId: string, workspaceId: string) {
-  const [workspace] = await getDb()
+export type AuthTransaction = Parameters<
+  Parameters<ReturnType<typeof getDb>["transaction"]>[0]
+>[0];
+
+export async function getUserWorkspace(
+  userId: string,
+  workspaceId: string,
+  tx?: AuthTransaction,
+) {
+  const query = (tx ?? getDb())
     .select({
       id: workspaces.id,
       name: workspaces.name,
@@ -93,6 +101,10 @@ export async function getUserWorkspace(userId: string, workspaceId: string) {
     )
     .limit(1);
 
+  // Token issuance must finish before a concurrent removal revokes its tokens.
+  const [workspace] = await (tx
+    ? query.for("share", { of: workspaceMembers })
+    : query);
   return workspace ?? null;
 }
 
